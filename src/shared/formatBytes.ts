@@ -40,6 +40,24 @@ export function formatDiskSize(mb: number): string {
 const BYTE_UNITS = ["KB", "MB", "GB", "TB", "PB"] as const;
 
 /**
+ * Compact token counts for KV pool readings: 883552 → 884k, 6291456 → 6.3M.
+ * Shared by the LLM panel's KV tile sub-line and the history KV chart corner,
+ * so both surfaces print the same number for the same reading.
+ */
+export function formatKvTokens(n: number): string {
+  const abs = Math.abs(n);
+  if (abs >= 1_000_000) {
+    const v = Math.round((n / 1_000_000) * 10) / 10;
+    return `${Number.isInteger(v) ? v.toFixed(0) : v.toFixed(1)}M`;
+  }
+  if (abs >= 1000) {
+    const v = abs >= 10_000 ? Math.round(n / 1000) : Math.round((n / 1000) * 10) / 10;
+    return `${Number.isInteger(v) ? v.toFixed(0) : v.toFixed(1)}k`;
+  }
+  return Math.round(n).toLocaleString();
+}
+
+/**
  * Exact byte counts for file and folder sizes: `18 KB`, `512 MB`, `4.2 GB`, `1.3 TB`.
  * Units are 1024 apart like the rest of the dashboard. Whole numbers from 100 up, one decimal
  * below; 1023.95 of a unit rolls into the next unit instead of printing 1024.0.
@@ -52,6 +70,25 @@ export function formatBytes(bytes: number | null | undefined): string {
   const digits = (u: number, v: number) => (u === 0 || v >= 100 ? 0 : 1);
   while (unit < BYTE_UNITS.length - 1 && Number(value.toFixed(digits(unit, value))) >= K) {
     value /= K;
+    unit += 1;
+  }
+  return `${value.toFixed(digits(unit, value))} ${BYTE_UNITS[unit]}`;
+}
+
+const DECIMAL_K = 1000;
+
+/**
+ * Decimal (SI, base-1000) byte counts for physical drive capacities as sold by
+ * manufacturers: `4000787030016` → `4.0 TB`, `512110190592` → `512 GB`.
+ */
+export function formatBytesDecimal(bytes: number | null | undefined): string {
+  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return "\u2014";
+  if (bytes < DECIMAL_K) return `${Math.round(bytes)} B`;
+  let value = bytes / DECIMAL_K;
+  let unit = 0;
+  const digits = (u: number, v: number) => (u === 0 || v >= 100 ? 0 : 1);
+  while (unit < BYTE_UNITS.length - 1 && Number(value.toFixed(digits(unit, value))) >= DECIMAL_K) {
+    value /= DECIMAL_K;
     unit += 1;
   }
   return `${value.toFixed(digits(unit, value))} ${BYTE_UNITS[unit]}`;

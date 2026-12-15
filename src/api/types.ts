@@ -1,3 +1,11 @@
+import type { EnergyPricePeriod } from "../shared/energyTariff";
+
+/** Additive display metadata; its associated English field remains authoritative for compatibility. */
+export interface LocalizedMessage {
+  key: string;
+  params?: Record<string, string | number>;
+}
+
 // ─── Spark config (matches server/sparks.json) ────────────
 export interface SparkConfig {
   id: string;
@@ -9,14 +17,18 @@ export interface SparkConfig {
    *   Real hardware is auto-detected once online.
    * - mac: an Apple Silicon Mac monitored over SSH with macOS tools
    *   (sysctl, vm_stat, powermetrics) and the optional Mac node agent. Always remote.
+   * - nas: a GPU-less Linux NAS (Synology DSM, UGOS Pro, generic) monitored
+   *   read-only over SSH; the GPU domain is skipped entirely.
    */
-  kind?: "spark" | "host" | "mac";
+  kind?: "spark" | "host" | "mac" | "nas";
   /**
    * Mac units only: read vitals + the runtime inventory from the on-device agent
    * (`agents/macos/sparkdash_mac_agent.py --serve`) instead of SSH-only reads.
    * Set `url` to override the whole endpoint, or `host`/`port` to build one.
    */
   agent?: MacAgentConfig | null;
+  /** NAS units only: survey cadence, smartctl/UPS switches and alert thresholds. */
+  nas?: NasOptions | null;
   /**
    * Optional OS platform override for SSH-collected units. "linux" (default)
    * uses /proc + vendor GPU tooling, "darwin" macOS hosts, "windows" Windows hosts
@@ -99,6 +111,11 @@ export interface SparkConfig {
    * Report tailnet presence via `tailscale status --json` (default false; all roles).
    */
   tailscaleMonitoring?: boolean;
+  /**
+   * Show the display-carveout card: what spark-attic does with the GB10's
+   * display carveout and how much of it is lent (default false; Linux Sparks).
+   */
+  atticMonitoring?: boolean;
   /** When true, storage is only updated on manual refresh, not auto-polled. */
   storagePollDisabled?: boolean;
 }
@@ -189,6 +206,8 @@ export interface HardwareInfo {
   gpuCount?: number;
   cudaDriver: string | null;
   storageModel: string | null;
+  /** NAS units: operating system and version (e.g. "DSM 7.4.1-90080 Update 2"). */
+  osVersion?: string | null;
 }
 
 // ─── GPU metrics ─────────────────────────────────────────
@@ -298,11 +317,12 @@ export type GpuPowerStatus =
 
 /** One health finding for a Spark (server rules in server/health/HealthEvaluator.js). */
 export interface HealthFinding {
-  id: "thermal" | "low-power" | "memory" | "xid" | "oom" | "concurrency" | "link-speed" | "roce-link" | "roce-loss";
+  id: "thermal" | "low-power" | "memory" | "xid" | "oom" | "concurrency" | "link-speed" | "roce-link" | "roce-loss" | "roce-pressure";
   severity: "warn" | "critical";
   title: string;
   detail: string;
   hint: string;
+  i18n?: { title?: LocalizedMessage; detail?: LocalizedMessage; hint?: LocalizedMessage };
 }
 
 export interface GpuMetricAvailability {
@@ -412,10 +432,25 @@ export interface CpuMetrics {
 }
 
 // ─── RAM metrics ─────────────────────────────────────────
+export type MacMemoryPressure = "normal" | "warning" | "critical" | "unknown";
+
+/** Disjoint physical RAM slices in MiB; GPU allocations belong within these slices. */
+export interface MacPhysicalMemory {
+  apps: number;
+  wired: number;
+  compressed: number;
+  cached: number;
+  free: number;
+  other: number;
+}
+
 export interface RamMetrics {
   used: number;
   total: number;
   percentage: number;
+  physical?: MacPhysicalMemory | null;
+  memoryPressure?: MacMemoryPressure;
+  swap?: { total: number; used: number; free: number };
 }
 
 // ─── Storage metrics ─────────────────────────────────────
@@ -492,7 +527,19 @@ export interface RoceDevice {
   counters: Record<string, number>;
   /** Change since the previous sample. */
   deltas: Record<string, number>;
-  loss: { rising: string[]; streak: number };
+  /**
+   * Packets lost or transfers that gave up: RDMA counters (sequence, ACK timeout, retries exceeded, ICRC)
+   * and port discards / CRC / symbol errors, by their sysfs and ethtool names. `streak` counts fast samples,
+   * `ethStreak` 30 s windows in a row with a rise; null until a first window exists.
+   */
+  loss: { rising: string[]; streak: number; ethStreak: number | null };
+  /**
+   * Receive buffers running out, not loss: RDMA out_of_buffer / rnr_nak_retry_err (retried after RNR NAK)
+   * and the netdev's rx_out_of_buffer (the host receive queue, kernel traffic rather than RDMA).
+   */
+  pressure: { rising: string[]; streak: number; ethStreak: number | null };
+  /** Change of the watched ethtool counters over the last 30 s window; null before the first window, or for a counter that was missing or reset. */
+  ethDeltas: Record<string, number | null> | null;
   /** ethtool -S subset (discards, CRC, pause frames, per-priority). */
   eth: Record<string, number> | null;
   flowControl: { rx: boolean | null; tx: boolean | null } | null;
@@ -513,14 +560,120 @@ export interface UnifiedMemoryMetrics {
   used: number;
   available: number;
   percentage: number;
-  oomRisk: "low" | "medium" | "high";
+  oomRisk: "low" | "medium" | "high" | null;
+  memoryPressure?: MacMemoryPressure;
+  physical?: MacPhysicalMemory | null;
+  swap?: { total: number; used: number; free: number };
   bandwidth: {
-    current: number;
+    /** GB/s; null when the local unit's dmon read failed or is unsupported (not measured). */
+    current: number | null;
     peak: number;
   };
 }
 
 // ─── LLM metrics ─────────────────────────────────────────
+/** Normalised slot view shared by every backend. Unknown values stay null. */
+export interface LlmSlots {
+  total: number | null;
+  running: number | null;
+  waiting: number | null;
+  /** Live state flags; counts are not fabricated when a backend omits them. */
+  prefilling: boolean;
+  decoding: boolean;
+  idle: boolean;
+}
+
+/** One TensorFold KV-ownership part (one per rank) and the rows it holds. */
+export interface LlmClusterPart {
+  id: string;
+  freeRows: number | null;
+  liveRows: number | null;
+  keptRows: number | null;
+  twinRows: number | null;
+  holdRows: number | null;
+  liveStreams: number | null;
+}
+
+/** One TensorFold rank's disk spill tier and rank-owned transfer counters. */
+export interface LlmClusterRank {
+  id: string;
+  spillPoints: number | null;
+  spillBlocks: number | null;
+  storedBytes: number | null;
+  capacityBytes: number | null;
+  diskFreeBytes: number | null;
+  stagingBytes: number | null;
+  stagingPeakBytes: number | null;
+  writesQueued: number | null;
+  writesCommitted: number | null;
+  writesFailed: number | null;
+  writesPending: number | null;
+  readBytes: number | null;
+  readFailed: number | null;
+  dedupBlocks: number | null;
+  dedupBytes: number | null;
+  compatibleMisses: number | null;
+  crcErrors: number | null;
+  sizeErrors: number | null;
+  evictedTurns: number | null;
+  evictedForks: number | null;
+  promptFetches: number | null;
+  promptRows: number | null;
+  promptBytes: number | null;
+  promptSyncs: number | null;
+  fetchRounds: number | null;
+  ownerRounds: number | null;
+  copies: number | null;
+  copyBytes: number | null;
+  plans: number | null;
+  checks: number | null;
+  transfersFailed: number | null;
+}
+
+/** The rank-pair stall/failure monitor TensorFold publishes for a multi-rank engine. */
+export interface LlmClusterPair {
+  failed: number | null;
+  busyMs: number | null;
+  stallMs: number | null;
+  stalled: boolean | null;
+  broken: boolean | null;
+}
+
+/** Cross-rank KV transfers: carries, moves, prompt fetches and copies. */
+export interface LlmClusterTransfer {
+  carries: number | null;
+  carryRescued: number | null;
+  carryPressure: number | null;
+  carryOthers: number | null;
+  carryPaused: number | null;
+  moves: number | null;
+  movedTokens: number | null;
+  movedBytes: number | null;
+  copies: number | null;
+  copyBytes: number | null;
+  promptFetches: number | null;
+  promptRows: number | null;
+  promptBytes: number | null;
+  promptSyncs: number | null;
+  fetchRounds: number | null;
+  ownerRounds: number | null;
+  transfersFailed: number | null;
+  refusedNoTarget: number | null;
+  noPart: number | null;
+  staled: number | null;
+}
+
+/** TensorFold multi-rank topology; absent for single-rank engines. */
+export interface LlmCluster {
+  parts: number | null;
+  partRows: number | null;
+  ranksReported: number | null;
+  pair: LlmClusterPair;
+  partStats: LlmClusterPart[];
+  ranks: LlmClusterRank[];
+  transfer: LlmClusterTransfer;
+}
+
 export interface LlmMetrics {
   /** The LLM port this snapshot came from — lets the UI match panels to probes by port, not array position. */
   port?: number;
@@ -529,7 +682,7 @@ export interface LlmMetrics {
   measurementValid?: boolean;
   /** Why the last poll's stats could not be read; null while they can. */
   measurementError?: string | null;
-  backend: "vllm" | "llama.cpp" | "sglang" | "lmstudio" | "ollama" | "ds4" | "exl3" | "q27" | "tensorfold" | "freetoken" | "radiance" | "strata" | "flare" | "locals" | "splash" | "pico" | null;
+  backend: "vllm" | "llama.cpp" | "sglang" | "lmstudio" | "ollama" | "ds4" | "exl3" | "q27" | "tensorfold" | "freetoken" | "radiance" | "strata" | "flare" | "locals" | "splash" | "pico" | "ignis" | "infernix" | "llama-swap" | null;
   /** How the monitor reaches the engine: its own address, or an SSH forward when only SSH gets there. */
   via?: "direct" | "ssh-tunnel";
   modelId: string | null;
@@ -544,6 +697,7 @@ export interface LlmMetrics {
   /** Occupied slots; null when the backend does not report occupancy. */
   slotsActive: number | null;
   slotsTotal: number;
+  slots?: LlmSlots | null;
   generationTps: number;
   /** How generationTps was measured when a backend exposes a fallback. */
   generationTpsSource?: "window" | "slot-mean" | "probe-sample" | "dashboard-stream" | null;
@@ -589,21 +743,33 @@ export interface LlmMetrics {
    */
   generationProgressTokens?: number | null;
   /**
-   * Share of the engine's KV cache pool held by requests (0–1): vLLM, q27,
-   * SGLang (`token_usage`) and TensorFold (`pool_tokens`). null when unknown.
+   * Share of the engine's KV cache held by requests (0–1): vLLM, q27, SGLang
+   * (`token_usage`) and TensorFold (`kv_cache_usage_ratio`). What the share is of
+   * depends on the backend — see `kvCacheUsageBasis`. null when unknown.
    */
   kvCacheUsage?: number | null;
+  /** Live named TensorFold stream ratios, distinct from shared cache occupancy. */
+  kvPoolUsage?: KvPoolRatio[] | null;
+  /**
+   * What `kvCacheUsage` is a share of, where the backend also reports `kvCacheTokens`:
+   * "pool" means it is the used fraction of that pool, so ratio × pool is the pool's used
+   * tokens (vLLM, FreeToken); "stream" is TensorFold's one-stream cache over that stream's
+   * own context window, which never derives a pool figure. null elsewhere.
+   */
+  kvCacheUsageBasis?: "pool" | "stream" | null;
   /**
    * TensorFold's own cache observation (`/health.live.cache`): the shared pool's disjoint
    * categories, the prompt-state snapshot store, and the engine's limits. Never derived from
    * `kvCacheUsage`, which is one stream's share of its window. Null for other backends.
    */
   cache?: LlmCacheMetrics | null;
+  /** TensorFold multi-rank topology, per-part KV rows, per-rank disk tiers and pair health. Null otherwise. */
+  cluster?: LlmCluster | null;
   /** Cumulative TTFT / request-latency histogram buckets for the history sampler. TensorFold only. */
   cacheHistograms?: LlmCacheHistograms | null;
-  /** Allocated KV-cache pool in tokens (vLLM `cache_config_info`). null when unknown. */
+  /** Allocated KV-cache pool in tokens (vLLM `cache_config_info`, TensorFold shard parts × rows). null when unknown. */
   kvCacheTokens?: number | null;
-  /** Free tokens in that pool (pool × (1 − usage)). null when pool or usage is unknown. */
+  /** Free tokens in that pool (vLLM: pool × (1 − usage); TensorFold: summed unheld rows). null when unknown. */
   kvCacheTokensAvailable?: number | null;
   /** Allocated KV-cache pool in bytes. null when unknown. */
   kvCacheMemoryBytes?: number | null;
@@ -629,6 +795,39 @@ export interface LlmMetrics {
   itlP95Seconds?: number | null;
   /** vLLM speculative/MTP acceptance rate (accepted/drafted, 0–1). null when unavailable. */
   mtpAcceptanceRate?: number | null;
+  /** Cumulative prefill seconds / finished-request count (TensorFold). Differenced by the history sampler. */
+  prefillSecondsTotal?: number | null;
+  prefillCountTotal?: number | null;
+  /** Cumulative decode seconds / finished-request count. */
+  decodeSecondsTotal?: number | null;
+  decodeCountTotal?: number | null;
+  /** Cumulative TTFT seconds / count (queue wait + prefill). */
+  ttftSecondsTotal?: number | null;
+  ttftCountTotal?: number | null;
+  /** Cumulative end-to-end latency seconds / count. */
+  latencySecondsTotal?: number | null;
+  latencyCountTotal?: number | null;
+  /** Cumulative inter-token latency seconds / count. */
+  tpotSecondsTotal?: number | null;
+  tpotCountTotal?: number | null;
+  /** Engine decode rounds (one batched decode step) since start. */
+  decodeRoundsTotal?: number | null;
+  /** Cumulative prefix-cache queries / hits in prompt tokens. */
+  prefixCacheQueriesTotal?: number | null;
+  prefixCacheHitsTotal?: number | null;
+  /** Cumulative MTP draft / accepted token counters. */
+  mtpDraftedTotal?: number | null;
+  mtpAcceptedTotal?: number | null;
+  /** Device memory the engine holds now / its peak, in bytes (TensorFold CUDA). */
+  deviceMemoryBytes?: number | null;
+  deviceMemoryPeakBytes?: number | null;
+  /** Requests a client abandoned before the reply left the server. */
+  clientDisconnectionsTotal?: number | null;
+  /** Mean request latency from the cumulative latency histogram (seconds). */
+  requestLatencySeconds?: number | null;
+  /** Prefill / decode request-time p95 from their histograms (seconds). */
+  prefillP95Seconds?: number | null;
+  decodeP95Seconds?: number | null;
   /**
    * Observational exposure hint from unauthenticated probe reachability +
    * configured target host scope. null when auth status is unknown.
@@ -641,6 +840,11 @@ export interface LlmMetrics {
    */
   lastActiveAt?: number | null;
   error: string | null;
+}
+
+export interface KvPoolRatio {
+  pool: string;
+  ratio: number;
 }
 
 /**
@@ -717,6 +921,9 @@ export interface LlmCacheHistogram {
 export interface LlmCacheHistograms {
   ttft: LlmCacheHistogram;
   latency: LlmCacheHistogram;
+  /** Prefill / decode request-time histograms, when the build exports them. */
+  prefill?: LlmCacheHistogram;
+  decode?: LlmCacheHistogram;
 }
 
 /** One UTC day of busy tok/s rollups (null avg = no busy samples). */
@@ -793,6 +1000,9 @@ export interface ComfyLastJob {
 export interface ComfyModelsInstalled {
   checkpoints: string[];
   loras: string[];
+  diffusionModels?: string[];
+  textEncoders?: string[];
+  vae?: string[];
 }
 
 export interface ComfyMetrics {
@@ -842,7 +1052,216 @@ export interface TailscaleMetrics {
   error: string | null;
 }
 
+/** attic.service's state on the unit; nulls when systemd could not be asked. */
+export interface AtticUnit {
+  /** false: not installed. */
+  present: boolean | null;
+  /** true while it runs, false when stopped or failed, null while it starts or stops. */
+  active: boolean | null;
+  /** systemd's ActiveState ("active", "inactive", "failed", …) or "not installed". */
+  state: string | null;
+}
+
+/**
+ * spark-attic's keyless status file. The numbers are set only while it is
+ * fresh (status "ready" or "refusing"): a stale file says nothing about what
+ * is lent now.
+ */
+export interface AtticStatus {
+  /**
+   * ready / refusing: atticd's own state. stale: not rewritten for three of its
+   * periods (atticd is not running). unreadable: no permission, or not a
+   * spark-attic status file. unknown: no clock reading to judge it by.
+   */
+  status: "ready" | "refusing" | "stale" | "unreadable" | "unknown";
+  /** Why atticd refuses, or why the file could not be read. */
+  why: string | null;
+  version: string | null;
+  driver: string | null;
+  /** "heap" or "list". */
+  mode: string | null;
+  /** The running driver's build is validated for this mode. */
+  validated: boolean | null;
+  validatedAt: string | null;
+  sizeMib: number | null;
+  freeMib: number | null;
+  largestMib: number | null;
+  lentMib: number | null;
+  /** Given back by clients, not yet free (CUDA may still map it). */
+  drainingMib: number | null;
+  clients: number | null;
+  /** Seconds since atticd last wrote the file, by the unit's own clock. */
+  ageS: number | null;
+  everyS: number | null;
+}
+
+/**
+ * What spark-attic does on the unit. lending: atticd lends (`attic.lentMib`
+ * of `attic.sizeMib`). refusing: it lends nothing, `attic.why` says why.
+ * unvalidated: it lends nothing until the running driver is validated. off:
+ * attic.service is stopped or failed. not installed: no attic.service and no
+ * status file. unknown: the probe failed, or its answer cannot be trusted (a
+ * stale or unreadable status file, no clock, no systemd, a unit that runs
+ * without its file).
+ */
+export type AtticState = "lending" | "refusing" | "unvalidated" | "off" | "not installed" | "unknown";
+
+export interface AtticMetrics {
+  /** True when the probe ran and its output was understood. */
+  available: boolean;
+  state: AtticState;
+  /** spark-attic's status file; null when there is none. */
+  attic: AtticStatus | null;
+  /** attic.service, atticd's unit. */
+  atticd: AtticUnit;
+  error: string | null;
+}
+
 // ─── Full metrics snapshot ────────────────────────────────
+/** One NAS drive. Fields no read-only interface provided stay null (shown as Unknown). */
+export interface NasDrive {
+  /** Kernel block device (sata1, sda, nvme0n1). */
+  device: string;
+  /** The platform's own bay label ("Drive 3", "M.2 Drive 1"); null on generic Linux. */
+  slot: string | null;
+  kind: "hdd" | "ssd" | "nvme" | null;
+  model: string | null;
+  vendor: string | null;
+  serial: string | null;
+  firmware: string | null;
+  capacityBytes: number | null;
+  temperatureC: number | null;
+  /** dsm: Synology's per-disk record; hwmon: kernel drivetemp; smartctl: SMART read. */
+  temperatureSource: "dsm" | "hwmon" | "smartctl" | null;
+  /** ok / warning / failing from the platform verdict or smartctl; null = unknown. */
+  health: "ok" | "warning" | "failing" | null;
+  healthSource: "dsm" | "smartctl" | null;
+  /** Machine-readable reasons behind a non-ok verdict (e.g. "unc_status:abnormal", "bad_sectors:8"). */
+  healthReasons: string[];
+  /** Flash only: remaining rated life, 0–100; null when not reported. */
+  remainingLifePct: number | null;
+  /** Key SMART counters; null when no attribute table could be read. */
+  smart: NasSmartCounters | null;
+  /** Full SMART attribute table (ATA); null when unavailable. */
+  attributes: NasSmartAttribute[] | null;
+  /** md arrays this drive is a member of (md2, md3…). */
+  arrays: string[];
+}
+
+export interface NasSmartCounters {
+  powerOnHours: number | null;
+  powerCycles: number | null;
+  reallocatedSectors: number | null;
+  pendingSectors: number | null;
+  offlineUncorrectable: number | null;
+  reportedUncorrectable: number | null;
+  crcErrors: number | null;
+  commandTimeouts: number | null;
+  /** NVMe: media and data integrity errors. */
+  mediaErrors: number | null;
+  /** NVMe: percentage of rated endurance used. */
+  percentageUsed: number | null;
+}
+
+export interface NasSmartAttribute {
+  id: number;
+  name: string;
+  value: number | null;
+  worst: number | null;
+  threshold: number | null;
+  raw: string;
+}
+
+/** One Linux md RAID array from /proc/mdstat. */
+export interface NasArray {
+  name: string;
+  /** raid0 / raid1 / raid5 / raid6 / raid10 / raidf1 / linear… */
+  level: string | null;
+  /** data: holds a volume; cache: SSD cache; system/swap: Synology's own OS arrays. */
+  role: "data" | "cache" | "system" | "swap";
+  /** md array_state (clean, active, degraded, broken, inactive…) or the mdstat state. */
+  state: string | null;
+  sizeBytes: number | null;
+  slotsTotal: number | null;
+  slotsUp: number | null;
+  /** mdstat slot map, e.g. "UU_" (U = up, _ = missing). */
+  slotMap: string | null;
+  degraded: boolean;
+  /** `slot` is the md descriptor index, not a physical bay slot. */
+  members: Array<{ device: string; partition: string; slot: number; state: "active" | "faulty" | "spare" }>;
+  /** A resync / recovery (rebuild) / reshape / check (scrub) in progress. */
+  sync: {
+    action: "resync" | "recovery" | "reshape" | "check" | "repair" | string;
+    progressPct: number | null;
+    etaMinutes: number | null;
+    speedKBps: number | null;
+    pending: boolean;
+  } | null;
+}
+
+/** A platform volume (Synology volumetab). */
+export interface NasVolume {
+  device: string;
+  path: string;
+  /** Platform status (normal, degraded, crashed…). */
+  status: string;
+  building: boolean | null;
+  /** The volume is served through an SSD cache device; null when unknown. */
+  ssdCache: boolean | null;
+}
+
+/** A UPS read through NUT (`upsc`). */
+export interface NasUps {
+  name: string;
+  model: string | null;
+  /** Raw NUT status flags, e.g. "OL", "OB DISCHRG", "OL CHRG", "OFF", "BYPASS". */
+  status: string;
+  onBattery: boolean;
+  lowBattery: boolean;
+  offline: boolean;
+  bypass: boolean;
+  replaceBattery: boolean;
+  overload: boolean;
+  chargePct: number | null;
+  runtimeSeconds: number | null;
+  loadPct: number | null;
+  nominalW: number | null;
+  /** Whole-UPS output power: reported by the UPS or estimated from load × nominal. Never NAS-only. */
+  powerW: number | null;
+  powerSource: "reported" | "estimated" | null;
+  inputVoltage: number | null;
+  batteryVoltage: number | null;
+  lastTest: string | null;
+}
+
+/** NAS-specific readings (kind "nas" only), refreshed on the slow NAS poll. */
+export interface NasMetrics {
+  platform: { vendor: "synology" | "ugreen" | "generic"; model: string | null; os: string | null };
+  drives: NasDrive[];
+  arrays: NasArray[];
+  volumes: NasVolume[];
+  ups: NasUps | null;
+  sampledAt: number;
+}
+
+/** Per-unit NAS options (SparkConfig.nas); the server fills defaults. */
+export interface NasOptions {
+  /** Seconds between NAS surveys (15–3600); null uses the server default (POLL_INTERVAL_DRIVES). */
+  drivePollSeconds: number | null;
+  /** Allow smartctl on generic Linux when the platform has no own verdicts (default true). */
+  smartctl: boolean;
+  /** Read a NUT UPS through upsc (default true). */
+  upsMonitoring: boolean;
+  /** NUT UPS name (ups or ups@host); null = the first UPS upsc lists. */
+  upsName: string | null;
+  hddWarnC: number;
+  hddCriticalC: number;
+  ssdWarnC: number;
+  ssdCriticalC: number;
+  /** Warn when an SSD's remaining life is at or below this percentage. */
+  ssdLifeWarnPct: number;
+}
+
 export interface SparkMetrics {
   gpu: GpuMetrics | null;
   cpu: CpuMetrics | null;
@@ -860,6 +1279,10 @@ export interface SparkMetrics {
   comfy?: ComfyMetrics | null;
   /** Tailnet probe result when monitoring is enabled; null when off or not yet polled. */
   tailscale?: TailscaleMetrics | null;
+  /** Display-carveout probe result when monitoring is enabled; null when off or not yet polled. */
+  attic?: AtticMetrics | null;
+  /** NAS units: drives, RAID arrays, volumes and UPS; null until the first NAS poll. */
+  nas?: NasMetrics | null;
   /**
    * Mac-agent units: model runtimes detected on the machine. null for other
    * transports (DGX Sparks, macs read over SSH) — an empty array only when the
@@ -970,8 +1393,10 @@ export interface SparkSnapshot {
   name: string;
   /** Why the last liveness check failed, when offline. null/absent when online. */
   offlineReason?: string | null;
-  /** Unit type: spark (DGX Spark), host (dedicated GPU Linux box), or mac (Apple Silicon). */
-  kind?: "spark" | "host" | "mac";
+  /** Unit type: spark (DGX Spark), host (dedicated GPU Linux box), mac (Apple Silicon), or nas (GPU-less Linux NAS). */
+  kind?: "spark" | "host" | "mac" | "nas";
+  /** NAS units: the configured options (thresholds, UPS, cadence); absent for other kinds. */
+  nasOptions?: NasOptions | null;
   /** OS of an SSH-collected unit; Windows units have no model launchers or CPU temperature. */
   platform?: "linux" | "darwin" | "windows";
   online: boolean;
@@ -1016,6 +1441,8 @@ export interface SparkSnapshot {
   comfyPort?: number;
   /** Whether tailnet presence is probed (opt-in; all roles) */
   tailscaleMonitoring?: boolean;
+  /** Whether the display carveout is probed (opt-in; Linux Sparks) */
+  atticMonitoring?: boolean;
   /** Hermes Agent update monitoring state (present in every snapshot). */
   hermes?: HermesStatus;
   hardware: HardwareInfo;
@@ -1155,7 +1582,14 @@ export interface FleetEnergy {
   coverage31dWindowMs?: number;
   nodeCoverage24hMs: Record<string, number>;
   nodeCoverage31dMs: Record<string, number>;
+  /**
+   * Mean watts per hour of the reporting series: the sum over the machines that reported,
+   * so one sleeping unit no longer blanks the slot. Falls back to the full-fleet series on
+   * records written before it existed.
+   */
   hourlyWatts24h: Array<number | null>;
+  /** How many nodes each hourly figure was summed over (null = no data in that slot). */
+  hourlyReportingNodeCount24h?: Array<number | null>;
   /** Wall power from external meters; present only while power meters are configured. */
   wall?: FleetWallEnergy;
 }
@@ -1190,6 +1624,8 @@ export interface FleetWallEnergy {
   nodeCoverage24hMs: Record<string, number>;
   nodeCoverage31dMs: Record<string, number>;
   hourlyWatts24h: Array<number | null>;
+  /** Absent on wall power: its fleet series stays full-fleet only. */
+  hourlyReportingNodeCount24h?: Array<number | null>;
 }
 
 // ─── API responses ────────────────────────────────────────
@@ -1433,6 +1869,22 @@ export interface DeskModelActivity {
   sources: Record<string, DeskActivitySource>;
 }
 
+/** Answer of the server-side self-update check (upstream `main` vs running version). */
+export interface UpdateStatus {
+  /** false when SPARKDASH_UPDATE_CHECK disables the outbound check. */
+  enabled: boolean;
+  /** Version of the running server; null when package.json is unreadable. */
+  currentVersion: string | null;
+  /** Version upstream `main` advertises; null until a check succeeds. */
+  latestVersion: string | null;
+  /** true: upstream is newer. false: up to date. null: not known. */
+  updateAvailable: boolean | null;
+  /** Markdown excerpt from upstream's changelog for versions newer than current; null when unavailable. */
+  notes: string | null;
+  /** Last successful check (ms epoch); null when none. */
+  checkedAt: number | null;
+}
+
 export interface InferenceActivity {
   enabled: boolean;
   available: boolean;
@@ -1458,6 +1910,8 @@ export interface InferenceActivity {
 }
 
 export interface Settings {
+  /** Read-only capability configured by TRAINING_PROGRESS_ENABLED on the server. */
+  trainingProgressEnabled?: boolean;
   /** Read-only server capability; configured through environment variables. */
   inferenceActivityEnabled?: boolean;
   pollIntervalMs: number;
@@ -1493,6 +1947,10 @@ export interface Settings {
   energyPricePerKwh: number | null;
   /** Currency symbol shown with cost estimates. */
   energyCurrency: string;
+  /** "tou": the hours in energyPricePeriods have their own price; other hours cost energyPricePerKwh. */
+  energyPriceMode?: "flat" | "tou";
+  /** Time-of-use periods (whole local hours [from, to), wrapping past midnight when from > to). */
+  energyPricePeriods?: EnergyPricePeriod[];
   /**
    * VRAM bars split by engine / system / free and judged by headroom. On by
    * default (server DEFAULTS and the UI's pre-load fallback both say true).
@@ -1608,6 +2066,10 @@ export interface HistoryStat {
   avg: number;
   max: number;
   min?: number;
+  /** Samples behind the bucket; only the insights endpoint asks for it. */
+  n?: number;
+  activeSum?: number;
+  activeCount?: number;
 }
 
 /** Unit-level series: %, °C, W, MB, bytes/s. */
@@ -1627,7 +2089,42 @@ export type HistoryUnitSeries =
   | "netTx";
 
 /** Per LLM endpoint: tok/s, and the KV pool fill as 0–1. */
-export type HistoryLlmSeries = "genTps" | "prefillTps" | "kvUsage";
+export type HistoryLlmSeries =
+  | "genTps"
+  | "prefillTps"
+  | "kvUsage"
+  | "perStreamTps"
+  | "requestsRunning"
+  | "requestsWaiting"
+  | "queued"
+  | "idle"
+  | "slotsTotal"
+  | "prefillActive"
+  | "decodeActive"
+  | "cacheHitRate"
+  | "mtpAcceptance"
+  | "prefillProgress"
+  | "generationProgress"
+  | "deviceMemory"
+  | "decodeEfficiency"
+  | "prefillSeconds"
+  | "prefillCount"
+  | "decodeSeconds"
+  | "decodeCount"
+  | "ttftTime"
+  | "ttftCount"
+  | "latencyTime"
+  | "latencyCount"
+  | "tpotTime"
+  | "tpotCount"
+  | "preemptions"
+  | "queueWait"
+  | "prefillShare"
+  | "overheadSeconds"
+  | "promptTokens"
+  | "cachedTokens"
+  | "genTokens"
+  | "decodeRounds";
 
 /** A bucket; a series the unit did not report in it is absent (a gap). */
 export type HistoryPoint = { t: number } & Partial<Record<HistoryUnitSeries, HistoryStat>>;
@@ -1636,8 +2133,10 @@ export type HistoryLlmPoint = { t: number } & Partial<Record<HistoryLlmSeries, H
 export interface MetricsHistoryData {
   enabled: true;
   range: MetricsHistoryRange;
-  /** Bucket width of the points; a jump larger than this is a gap. */
+  /** Bucket width of the unit points; a jump larger than this is a gap. */
   stepMs: number;
+  /** Bucket width of the LLM points (their own coarser tiers), when present. */
+  llmStepMs?: number;
   /** Window the range covers (epoch ms); the x-axis spans exactly this. */
   from: number;
   to: number;
@@ -1731,6 +2230,145 @@ export interface MetricsHistoryCache {
 
 export type MetricsHistoryResponse = MetricsHistoryData | { enabled: false };
 
+// ─── LLM server insights ─────────────────────────────────
+/** One queue-depth bin: what decode and request time look like at that depth. */
+export interface LlmQueueBin {
+  id: string;
+  label: string;
+  buckets: number;
+  requests: number;
+  waitingMean: number | null;
+  runningMean: number | null;
+  perStreamTps: number | null;
+  genTps: number | null;
+  ttftSeconds: number | null;
+  prefillSeconds: number | null;
+  decodeSeconds: number | null;
+  cacheHitRate: number | null;
+  kvUsage: number | null;
+  decodeEfficiency: number | null;
+  prefillActiveFraction: number | null;
+  decodeActiveFraction: number | null;
+  prefillShare: number | null;
+}
+
+export interface LlmQueueKnee {
+  waiting: string;
+  baselineWaiting: string;
+  baselinePerStreamTps: number;
+  baselinePrefillSeconds: number | null;
+  perStreamTps: number;
+  buckets: number;
+  collapse: {
+    waiting: string;
+    perStreamTps: number | null;
+    ttftSeconds: number | null;
+    prefillSeconds: number | null;
+  } | null;
+}
+
+export interface LlmRequestTime {
+  requests: number;
+  queueSecondsPerRequest: number | null;
+  prefillSecondsPerRequest: number | null;
+  decodeSecondsPerRequest: number | null;
+  ttftSecondsPerRequest: number | null;
+  latencySecondsPerRequest: number | null;
+  queueShare: number | null;
+  prefillShare: number | null;
+  decodeShare: number | null;
+  overheadShare: number | null;
+  meanInterTokenSeconds: number | null;
+  perStreamTpsFromTpot: number | null;
+}
+
+export interface LlmCacheInsight {
+  hitRate: number | null;
+  hitRateGauge: number | null;
+  promptTokens: number | null;
+  cachedTokens: number | null;
+  computedTokens: number | null;
+  targetHitRate: number;
+  prefillSavedPerRequest: number | null;
+  prefillSavedTotal: number | null;
+  telemetry: LlmCacheMetrics["status"] | null;
+}
+
+export interface LlmKvInsight {
+  usageMean: number | null;
+  usageMax: number | null;
+  deviceMeanGb: number | null;
+  deviceMaxGb: number | null;
+  preemptions: number | null;
+  clientDisconnections: number | null;
+}
+
+export interface LlmMtpInsight {
+  acceptance: number | null;
+  tokensPerRound: number | null;
+  decodeTps: number | null;
+  rounds: number | null;
+}
+
+export interface LlmWorkloadInsight {
+  promptTokens: number | null;
+  completionTokens: number | null;
+  promptPerCompletion: number | null;
+  cachedShare: number | null;
+  promptPerRequest: number | null;
+  outputPerRequest: number | null;
+}
+
+export interface LlmTimeInState {
+  prefillFraction: number | null;
+  decodeFraction: number | null;
+  queuedFraction: number | null;
+  idleFraction: number | null;
+  runningMean: number | null;
+  waitingMean: number | null;
+  waitingMax: number | null;
+}
+
+export type LlmInsightKind =
+  | "queueKnee"
+  | "queuePrefill"
+  | "requestBreakdown"
+  | "cacheGap"
+  | "cacheTelemetryMissing"
+  | "kvPressure"
+  | "mtpEfficiency"
+  | "longContext";
+
+/** Advisory finding; `params` are numeric/string values for the i18n template. */
+export interface LlmInsight {
+  kind: LlmInsightKind;
+  severity: "info" | "warn";
+  params: Record<string, number | string | null>;
+}
+
+export interface LlmInsightsData {
+  enabled: true;
+  port: number;
+  range: MetricsHistoryRange;
+  stepMs: number;
+  from: number;
+  to: number;
+  available: boolean;
+  reason: string | null;
+  sampleBuckets: number;
+  queueBins: LlmQueueBin[];
+  knee: LlmQueueKnee | null;
+  requestTime: LlmRequestTime | null;
+  cache: LlmCacheInsight | null;
+  kv: LlmKvInsight | null;
+  mtp: LlmMtpInsight | null;
+  workload: LlmWorkloadInsight | null;
+  timeInState: LlmTimeInState | null;
+  insights: LlmInsight[];
+}
+
+export type LlmInsightsResponse = LlmInsightsData | { enabled: false };
+
 export interface SparksListResponse {
   sparks: SparkConfig[];
 }
@@ -1753,6 +2391,9 @@ export interface SparkTestResponse {
 
 export interface ApiError {
   error: string;
+  code?: string;
+  partial?: boolean;
+  i18n?: { error?: LocalizedMessage; message?: LocalizedMessage };
 }
 
 // ─── LLM decode benchmark ────────────────────────────────
@@ -1968,6 +2609,20 @@ export interface PrefillBenchSizeResult {
   samples?: number;
   /** Samples the size asked for; samples < samplesRequested means a partial row (see `notice`). */
   samplesRequested?: number;
+  /** Successful measurements in request order. Older benchmark records may omit this field. */
+  sampleMeasurements?: {
+    prefillTps: number;
+    method: "server" | "ttft";
+    lowConfidence: boolean;
+    promptTokens: number;
+    cachedTokens: number;
+    serverPromptMs: number | null;
+    serverPromptN: number | null;
+    ttftMs: number;
+    ttftContentMs: number | null;
+    completionTokens: number;
+    durationMs: number;
+  }[];
   /** The TTFT-method rate leans heavily on the overhead calibration (overhead > 30% of TTFT). */
   lowConfidence?: boolean;
   /** Why a row is partial (some samples failed or were cancelled). */
@@ -2540,6 +3195,7 @@ export interface ActivityEvent {
   sparkName?: string | null;
   message: string;
   data?: unknown;
+  i18n?: { message?: LocalizedMessage };
 }
 
 // ─── User-registered LLM launchers (start.sh / stop.sh) ───
@@ -2658,6 +3314,16 @@ export interface EnergyHistoryRow {
   avgWatts: number | null;
   fleetEnergyWh: number;
   fleetCoverageMs: number;
+  /**
+   * The series the charts draw: energy summed over the nodes reporting in each minute, so an
+   * hour with one unit asleep still has a value. Older records fall back to the full-fleet
+   * figures above.
+   */
+  avgReportingWatts?: number | null;
+  reportingEnergyWh?: number;
+  reportingCoverageMs?: number;
+  /** Fewest nodes the reporting series covered in this hour (null = no reporting data). */
+  reportingNodeCount?: number | null;
   outputTokens: number;
   coveredOutputTokens: number;
   // ── Optional, present only in hours that have them ──
@@ -2712,6 +3378,8 @@ export interface MonthlyEnergyMonth {
   outputTokens: number;
   coveredOutputTokens: number;
   whPerOutputToken: number | null;
+  /** From this instant on, every node's energy is also kept per hour (hourWh). Absent for months from before hourly records. */
+  binnedFromMs?: number;
   // ── Present only in months with wall power (measured or filled) ──
   totalWallWh?: number;
   totalWallFilledWh?: number;
@@ -2733,6 +3401,10 @@ export interface MonthlyEnergyNode {
   wallMeteredMs?: number;
   wallFilledWh?: number;
   wallFilledMs?: number;
+  /** Wh per UTC hour of the month, index 0 = its first hour; trailing empty hours left out. */
+  hourWh?: number[];
+  /** The same for wall power, filled time included. */
+  wallHourWh?: number[];
 }
 
 export interface MonthlyEnergy {
@@ -3166,6 +3838,43 @@ export interface StorageEntry {
    * a scan stopped early, or nothing readable.
    */
   modifiedAt?: number;
+}
+
+/** Remove agent junk: where an item came from, as the dashboard groups it. */
+export type AgentJunkGroup = "worktrees" | "temp" | "sessions" | "editors" | "scratch" | "caches";
+/** The smart guess: junk (ticked by Smart pick), likely, review (check first) or keep. */
+export type AgentJunkVerdict = "junk" | "likely" | "review" | "keep";
+
+export interface AgentJunkSignal {
+  /** age, recent, age-unknown, untracked, no-git, home-root, uncommitted, memory, tests-folder, worktree-session, current-version, size-partial */
+  code: string;
+  days?: number;
+}
+
+export interface AgentJunkItem {
+  path: string;
+  name: string;
+  type: "d" | "f";
+  /** Null when it could not be measured in time. */
+  bytes: number | null;
+  /** Newest change of anything in it, seconds since 1970 by the unit's clock; null when not known. */
+  modifiedAt: number | null;
+  rule: string;
+  group: AgentJunkGroup;
+  agent: string;
+  verdict: AgentJunkVerdict;
+  score: number;
+  signals: AgentJunkSignal[];
+}
+
+export interface AgentJunkResult {
+  checkedAt: number;
+  home: string | null;
+  git: "ok" | "missing";
+  /** Every home folder was looked through in time and nothing was left out. */
+  complete: boolean;
+  more: boolean;
+  items: AgentJunkItem[];
 }
 
 export interface StorageScanRequest extends StorageElevation {

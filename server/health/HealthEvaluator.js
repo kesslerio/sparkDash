@@ -1,3 +1,5 @@
+import { healthI18n } from "../i18n/messages.js";
+
 /**
  * Fleet health findings: small, explainable rules over metrics sparkDash
  * already collects. One evaluator per Spark keeps the few bits of state the
@@ -6,6 +8,9 @@
  * A finding is { id, severity: "warn" | "critical", title, detail, hint }.
  * Rules never throw and never guess: a missing metric simply raises nothing.
  */
+
+import { ETH_LOSS_COUNTERS, ETH_PRESSURE_COUNTERS } from "../collectors/roce.js";
+import { NAS_DEFAULTS } from "../collectors/NasProbe.js";
 
 /**
  * Samples the low-power condition must hold for. A stall that clears within a
@@ -153,10 +158,14 @@ export class HealthEvaluator {
       this._concurrency(llm, mem, out);
       this._link(net, out);
       this._roce(metrics?.roce ?? null, out);
+      this._nas(metrics?.nas ?? null, metrics?.nasThresholds ?? null, out);
     } catch {
       /* a rule bug must never break the poll loop */
     }
-    return out;
+    return out.map((finding) => {
+      const i18n = healthI18n(finding);
+      return i18n ? { ...finding, i18n } : finding;
+    });
   }
 
   _thermal(gpu, out) {
@@ -230,6 +239,19 @@ export class HealthEvaluator {
   }
 
   _memory(mem, out) {
+    // macOS reports native pressure; when it could not be read ("unknown"), fall back to headroom.
+    if (mem?.memoryPressure === "normal") return;
+    if (mem?.memoryPressure === "warning" || mem?.memoryPressure === "critical") {
+      const critical = mem.memoryPressure === "critical";
+      out.push({
+        id: "memory",
+        severity: critical ? "critical" : "warn",
+        title: critical ? "Memory pressure is critical" : "Memory pressure is elevated",
+        detail: `macOS reports ${mem.memoryPressure} memory pressure.`,
+        hint: "Stop a model you are not using or lower its context length to reduce memory use.",
+      });
+      return;
+    }
     const avail = num(mem?.available);
     const total = num(mem?.total);
     if (avail == null || total == null || total <= 0) return;
@@ -283,6 +305,7 @@ export class HealthEvaluator {
   }
 
   _concurrency(llm, mem, out) {
+    if (mem?.memoryPressure === "normal") return;
     const serving = llm.filter((l) => l && l.available && l.modelId);
     const ids = new Set(serving.map((l) => l.modelId));
     if (ids.size < 2) return;
@@ -312,8 +335,40 @@ export class HealthEvaluator {
 
 
 // RoCE rules (see collectors/roce.js). Kept out of the class body above for readability.
-const ROCE_LOSS_STREAK = 3;
-const ROCE_ETH_LOSS_STREAK = 2;
+/** Fast (~5 s) samples in a row with a rising RDMA counter before a finding. */
+const ROCE_STREAK = 3;
+/** Slow (30 s) samples in a row with a rising ethtool counter before a finding. */
+const ROCE_ETH_STREAK = 2;
+const ETH_COUNTER_NAMES = new Set([...ETH_LOSS_COUNTERS, ...ETH_PRESSURE_COUNTERS]);
+
+/** What each counter means, in the words of the finding. */
+const ROCE_COUNTER_NOTES = {
+  packet_seq_err: "RDMA packets missing or out of order",
+  local_ack_timeout_err: "RDMA acknowledgements timed out",
+  implied_nak_seq_err: "RDMA acknowledgements implied a lost packet",
+  req_transport_retries_exceeded: "an RDMA transfer gave up after its transport retries",
+  req_rnr_retries_exceeded: "an RDMA transfer gave up after its RNR retries",
+  rx_icrc_encapsulated: "RDMA packets with a bad ICRC",
+  rx_discards_phy: "frames discarded at the port for lack of port buffers",
+  tx_discards_phy: "frames discarded at the port on transmit",
+  rx_crc_errors_phy: "frames with CRC errors at the port",
+  rx_symbol_err_phy: "symbol errors on the wire",
+  out_of_buffer: "the RDMA receiver had no receive buffer posted and answered RNR NAK, the peer retries",
+  rnr_nak_retry_err: "this side retried after the peer's RNR NAK",
+  rx_out_of_buffer: "frames were dropped because the host receive queue of the netdev had no free buffer; kernel traffic on the port, not RDMA",
+};
+
+/** "enp1: rx_out_of_buffer +52 since the last successful counter read (...), out_of_buffer +4 (...)": the counters by name, with the last change. */
+function describeRising(d, names) {
+  const parts = names.map((name) => {
+    const eth = ETH_COUNTER_NAMES.has(name);
+    const delta = num(eth ? d.ethDeltas?.[name] : d.deltas?.[name]);
+    const change = delta != null && delta > 0 ? ` +${delta}${eth ? " since the last successful counter read" : ""}` : "";
+    const note = ROCE_COUNTER_NOTES[name];
+    return `${name}${change}${note ? ` (${note})` : ""}`;
+  });
+  return `${d.netdev ?? d.name}: ${parts.join(", ") || "counters rising"}`;
+}
 
 HealthEvaluator.prototype._roce = function roce(roce, out) {
   const devices = Array.isArray(roce?.devices) ? roce.devices : [];
@@ -328,17 +383,223 @@ HealthEvaluator.prototype._roce = function roce(roce, out) {
       hint: "Check the cable, the transceiver and the switch port. Tensor-parallel and NCCL traffic over this port stalls or falls back to another path.",
     });
   }
-  // Loss counters that keep rising across several samples in a row.
-  const lossy = devices.filter(
-    (d) => d.active && ((num(d.loss?.streak) ?? 0) >= ROCE_LOSS_STREAK || (num(d.loss?.ethStreak) ?? 0) >= ROCE_ETH_LOSS_STREAK)
-  );
+  // A signal that kept rising for several samples in a row (an unknown streak is null, never a hit).
+  const sustained = (signal) =>
+    devices.filter((d) => d.active && ((num(signal(d)?.streak) ?? 0) >= ROCE_STREAK || (num(signal(d)?.ethStreak) ?? 0) >= ROCE_ETH_STREAK));
+  // Packets lost on the wire or transfers that gave up.
+  const lossy = sustained((d) => d.loss);
   if (lossy.length > 0) {
     out.push({
       id: "roce-loss",
       severity: "warn",
       title: "RoCE is dropping packets",
-      detail: lossy.map((d) => `${d.netdev ?? d.name}: ${(d.loss.rising ?? []).join(", ") || "counters rising"}`).join("; ") + ".",
-      hint: "Rising out_of_buffer, sequence or ack-timeout errors point at congestion or a lossless-network (PFC/ECN) misconfiguration. Compare the PFC and trust settings on every Spark and on the switch.",
+      detail: lossy.map((d) => describeRising(d, d.loss.rising ?? [])).join("; ") + ".",
+      hint: "Sequence, ACK-timeout and retries-exceeded errors mean RDMA packets were lost or a transfer gave up; port discards and CRC or symbol errors mean the wire or the switch dropped or corrupted frames. Check the cable, the transceiver and the switch port, and compare the PFC and trust settings on every Spark and on the switch.",
+    });
+  }
+  // Receive pressure: RDMA may retry RNR; kernel netdev queue exhaustion drops frames in the host.
+  const pressured = sustained((d) => d.pressure);
+  if (pressured.length > 0) {
+    const names = new Set(pressured.flatMap((d) => d.pressure.rising ?? []));
+    const advice = [];
+    if (names.has("out_of_buffer") || names.has("rnr_nak_retry_err")) advice.push("Check the receiving process and its RDMA receive-queue depth and buffer posting. RNR retries may recover, but req_rnr_retries_exceeded means a transfer failed; a flat failure counter alone does not prove completion.");
+    if (names.has("rx_out_of_buffer")) advice.push("Host receive-queue drops affect kernel network traffic, not RDMA. Compare softnet drops, IRQ placement and transport retransmits first. Consider receive-ring or MTU tuning only in a maintenance window after measuring the impact; Ethernet ring tuning does not provision RDMA receive buffers.");
+    out.push({
+      id: "roce-pressure",
+      severity: "warn",
+      title: "Receive buffers keep running out on a RoCE port",
+      detail: pressured.map((d) => describeRising(d, d.pressure.rising ?? [])).join("; ") + ".",
+      hint: advice.join(" "),
+    });
+  }
+};
+
+// NAS rules (see collectors/NasProbe.js). Every rule reads only what the probe
+// measured: a drive with no temperature or verdict raises nothing.
+
+/** "Drive 3 (ST4000VN006)" — the name a person finds in the NAS UI. */
+function driveLabel(d) {
+  const name = d.slot || d.device;
+  return d.model ? `${name} (${d.model})` : name;
+}
+
+/** "about 95 min" / "about 3.2 h" left of a resync. */
+function etaText(minutes) {
+  const m = num(minutes);
+  if (m == null) return "";
+  return m >= 120 ? `, about ${(m / 60).toFixed(1)} h left` : `, about ${Math.max(1, Math.round(m))} min left`;
+}
+
+const REBUILD_ACTIONS = new Set(["recovery", "resync", "reshape"]);
+
+HealthEvaluator.prototype._nas = function nas(nas, thresholds, out) {
+  if (!nas || typeof nas !== "object") return;
+  const t = { ...NAS_DEFAULTS, ...(thresholds ?? {}) };
+  // Members are normalized here so a malformed list on one array cannot hide another array's finding.
+  const arrays = (Array.isArray(nas.arrays) ? nas.arrays : [])
+    .filter((a) => a && typeof a === "object")
+    .map((a) => ({ ...a, members: Array.isArray(a.members) ? a.members.filter((m) => m && typeof m === "object") : [] }));
+  const drives = (Array.isArray(nas.drives) ? nas.drives : []).filter((d) => d && typeof d === "object");
+  // Each rule runs on its own: a malformed entry for one cannot hide another's finding.
+  for (const rule of [nasArrayRule, nasDriveHealthRule, nasDriveTempRule, nasSsdLifeRule, nasUpsRule]) {
+    try {
+      rule(nas, arrays, drives, t, out);
+    } catch {
+      /* skip this rule for this sample */
+    }
+  }
+};
+
+function nasArrayRule(_nas, arrays, _drives, _t, out) {
+  // Arrays: degraded or broken is critical (one more failure can lose data); a
+  // rebuild in progress, or a failed spare, is a warning. Scrubs are maintenance.
+  const degraded = arrays.filter((a) => a.degraded);
+  const rebuilding = arrays.filter((a) => !a.degraded && a.sync && REBUILD_ACTIONS.has(a.sync.action));
+  const failedSpare = arrays.filter(
+    (a) => !a.degraded && !rebuilding.includes(a) && a.members.some((m) => m.state === "faulty")
+  );
+  if (degraded.length || rebuilding.length || failedSpare.length) {
+    const parts = [
+      ...degraded.map((a) => {
+        const up = num(a.slotsUp);
+        const total = num(a.slotsTotal);
+        const faulty = a.members.filter((m) => m.state === "faulty").map((m) => m.device);
+        const slots = up != null && total != null ? `${up} of ${total} disks up` : "missing a disk";
+        const sync = a.sync && num(a.sync.progressPct) != null ? `, ${a.sync.action} ${a.sync.progressPct}%${etaText(a.sync.etaMinutes)}` : "";
+        if (a.state === "broken" || a.state === "inactive" || a.state === "failed") {
+          return `${a.name} (${a.level ?? "md"}) is ${a.state}${faulty.length ? `: faulty ${faulty.join(", ")}` : ""}`;
+        }
+        return `${a.name} (${a.level ?? "md"}) is degraded: ${slots}${faulty.length ? `, faulty ${faulty.join(", ")}` : ""}${sync}`;
+      }),
+      ...rebuilding.map((a) => {
+        const pct = num(a.sync.progressPct);
+        return `${a.name} (${a.level ?? "md"}) is running ${a.sync.action}${pct != null ? `: ${pct}% done${etaText(a.sync.etaMinutes)}` : a.sync.pending ? " (pending)" : ""}`;
+      }),
+      ...failedSpare.map((a) => {
+        const faulty = a.members.filter((m) => m.state === "faulty").map((m) => m.device);
+        return `${a.name} (${a.level ?? "md"}) has a failed member outside its active set: ${faulty.join(", ")}`;
+      }),
+    ];
+    out.push({
+      id: "nas-array",
+      severity: degraded.length ? "critical" : "warn",
+      title: degraded.length ? "A storage array is degraded" : rebuilding.length ? "A storage array is rebuilding" : "A storage array has a failed spare",
+      detail: `${parts.join("; ")}.`,
+      hint: degraded.length
+        ? "Replace or reseat the failed drive and let the array rebuild. Until it finishes, one more drive failure can lose the data on this array: make sure the backup is current."
+        : rebuilding.length
+          ? "The array is redundant again once the rebuild finishes. Heavy I/O slows the rebuild; avoid replacing another drive until it completes."
+          : "The array is still redundant, but its spare has failed: replace that drive so a rebuild can start when an active disk fails.",
+    });
+  }
+}
+
+function nasDriveHealthRule(_nas, _arrays, drives, _t, out) {
+  // Drive health: the platform's verdict, plus sector counters that predict failure.
+  const failing = drives.filter((d) => d.health === "failing");
+  const suspect = drives.filter((d) => {
+    if (d.health === "failing") return false;
+    const s = d.smart ?? {};
+    return d.health === "warning" || (num(s.pendingSectors) ?? 0) > 0 || (num(s.offlineUncorrectable) ?? 0) > 0 || (num(s.mediaErrors) ?? 0) > 0;
+  });
+  if (failing.length || suspect.length) {
+    const describe = (d) => {
+      const s = d.smart ?? {};
+      const reasons = [];
+      if ((num(s.pendingSectors) ?? 0) > 0) reasons.push(`${s.pendingSectors} pending sectors`);
+      if ((num(s.offlineUncorrectable) ?? 0) > 0) reasons.push(`${s.offlineUncorrectable} uncorrectable sectors`);
+      if ((num(s.mediaErrors) ?? 0) > 0) reasons.push(`${s.mediaErrors} media errors`);
+      for (const r of d.healthReasons ?? []) reasons.push(r);
+      const verdict = d.health === "failing" || d.health === "warning" ? d.health : "SMART counters";
+      return `${driveLabel(d)}: ${verdict}${reasons.length ? ` (${reasons.join(", ")})` : ""}`;
+    };
+    out.push({
+      id: "nas-drive-health",
+      severity: failing.length ? "critical" : "warn",
+      title: failing.length ? "A drive is failing" : "A drive reports early signs of failure",
+      detail: `${[...failing, ...suspect].map(describe).join("; ")}.`,
+      hint: "Check the drive in the NAS storage manager and run an extended SMART test. Back up the data on its array and plan a replacement; pending or uncorrectable sectors usually grow.",
+    });
+  }
+}
+
+function nasDriveTempRule(_nas, _arrays, drives, t, out) {
+  // Temperature against the per-kind thresholds (spinning vs flash).
+  const hot = [];
+  let critical = false;
+  for (const d of drives) {
+    const c = num(d.temperatureC);
+    if (c == null) continue;
+    const flash = d.kind === "ssd" || d.kind === "nvme";
+    const warnC = flash ? t.ssdWarnC : t.hddWarnC;
+    const critC = flash ? t.ssdCriticalC : t.hddCriticalC;
+    if (c < warnC) continue;
+    if (c >= critC) critical = true;
+    hot.push(`${driveLabel(d)} ${Math.round(c)}°C (warns at ${warnC}°C, critical at ${critC}°C)`);
+  }
+  if (hot.length) {
+    out.push({
+      id: "nas-drive-temp",
+      severity: critical ? "critical" : "warn",
+      title: critical ? "A drive is critically hot" : "A drive is running hot",
+      detail: `${hot.join("; ")}.`,
+      hint: "Check the NAS fans and dust filters, the room temperature and that nothing blocks the vents. Sustained heat shortens drive life.",
+    });
+  }
+}
+
+function nasSsdLifeRule(_nas, _arrays, drives, t, out) {
+  // Flash wear: the platform's remaining-life estimate.
+  const worn = drives.filter((d) => num(d.remainingLifePct) != null && d.remainingLifePct <= t.ssdLifeWarnPct);
+  if (worn.length) {
+    out.push({
+      id: "nas-ssd-life",
+      severity: "warn",
+      title: "An SSD is near the end of its rated life",
+      detail: `${worn.map((d) => `${driveLabel(d)}: ${d.remainingLifePct}% life left`).join("; ")} (warns at ${t.ssdLifeWarnPct}%).`,
+      hint: "Plan a replacement. A worn cache SSD can turn read-only or fail; remove it from the cache before it does.",
+    });
+  }
+
+}
+
+function nasUpsRule(nas, _arrays, _drives, _t, out) {
+  // nas-ups: the NAS may lose power soon (on battery, low battery).
+  // nas-ups-battery: the UPS may not carry it through an outage (output off,
+  // bypass, worn battery, overload).
+  const ups = nas.ups;
+  if (!ups || typeof ups !== "object") return;
+  const charge = num(ups.chargePct);
+  const runtime = num(ups.runtimeSeconds);
+  const extra = [charge != null ? `${Math.round(charge)}% charge` : null, runtime != null ? `${Math.round(runtime / 60)} min runtime` : null].filter(Boolean);
+  const suffix = extra.length ? ` (${extra.join(", ")})` : "";
+  if (ups.onBattery || ups.lowBattery) {
+    out.push({
+      id: "nas-ups",
+      severity: ups.lowBattery ? "critical" : "warn",
+      title: ups.lowBattery ? "UPS battery is low" : "NAS is running on UPS battery",
+      detail: `${ups.name}: ${[ups.onBattery ? "running on battery" : null, ups.lowBattery ? "battery low" : null].filter(Boolean).join(", ")}${suffix}.`,
+      hint: ups.onBattery
+        ? "Mains power is out. The NAS shuts down when the battery runs low; save work on anything that depends on it."
+        : /(^|\s)OL(\s|$)/.test(String(ups.status ?? ""))
+          ? "The UPS is on mains but its battery is low: it may still be charging after an outage, or the battery is failing. The NAS would not ride through another outage now."
+          : "The UPS reports a low battery. The NAS would not ride through an outage now; check the UPS and its battery.",
+    });
+  }
+  if (ups.offline || ups.bypass || ups.replaceBattery || ups.overload) {
+    out.push({
+      id: "nas-ups-battery",
+      severity: "warn",
+      title: "UPS needs attention",
+      detail: `${ups.name}: ${[
+        ups.offline ? "output is off" : null,
+        ups.bypass ? "on bypass, battery not protecting the load" : null,
+        ups.replaceBattery ? "battery needs replacement" : null,
+        ups.overload ? "overloaded" : null,
+      ]
+        .filter(Boolean)
+        .join(", ")}${suffix}.`,
+      hint: "Turn the UPS output back on or take it off bypass, replace a worn battery, or reduce the load, so it can carry the NAS through an outage.",
     });
   }
 };

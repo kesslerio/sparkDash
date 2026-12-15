@@ -55,6 +55,8 @@ DEFAULT_CONTROL = Path(__file__).resolve().with_name("control.json")
 CONTROL_SCHEMA = "sparkdash.mac-control/1"
 
 SAMPLE_TTL_S = 2.0            # share one sample across close-together requests
+NETWORK_PROBE_INTERVAL_S = 1.0   # background interface counters, fresher than any poll
+NETWORK_COUNTER_MAX_AGE_S = 5.0  # probe counters older than this yield to an inline read
 CMD_TIMEOUT_S = 4.0
 MAX_CMD_TIMEOUT_S = 8.0    # one probe may be slow; it may not be unbounded
 COLLECT_DEADLINE_S = 12.0  # /metrics must answer even if a probe ignores its timeout
@@ -218,20 +220,42 @@ def parse_vm_stat(text: str) -> dict[str, int]:
         "speculative": pages("Pages speculative"),
         "wired": pages("Pages wired down"),
         "compressed": pages("Pages occupied by compressor"),
+        "compressedAvailable": bool(re.search(r"Pages occupied by compressor:\s+\d+", text)),
         "purgeable": pages("Pages purgeable"),
         "anonymous": pages("Anonymous pages"),
         "fileBacked": pages("File-backed pages"),
     }
 
 
-def unified_memory(vm: dict[str, int], memsize_bytes: int) -> dict[str, object]:
-    """Unified memory in MB, counted like Activity Monitor's "Memory Used".
+def parse_gpu_in_use_bytes(text: str) -> int | None:
+    """Bytes of unified memory the GPU driver holds: the sum of every
+    `"In use system memory"=N` in `ioreg -c IOAccelerator`; None when absent."""
+    values = re.findall(r'"In use system memory"=(\d+)', text or "")
+    return sum(int(v) for v in values) if values else None
 
-    Same arithmetic and field names as the SSH Mac collector
-    (MacSystemCollector.unifiedMemoryFromVmStat) so a node reads identically
-    over either transport: app memory (anonymous pages minus purgeable) + wired
-    (what Metal pins, incl. MLX weights and KV cache) + compressor pages;
-    file-backed cache counts as available.
+
+def gpu_in_use_bytes() -> int | None:
+    return parse_gpu_in_use_bytes(run(["/usr/sbin/ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"], timeout=3.0))
+
+
+def gpu_share_mb(gpu_bytes: int | None, used_mb: float) -> int | None:
+    """The GPU's share of memory in use (MiB), as SystemCollector.macGpuUsedMB:
+    None when unread or implausible (at or above the whole pool's use)."""
+    if gpu_bytes is None or not used_mb or used_mb <= 0:
+        return None
+    mb = int(round(gpu_bytes / MB))
+    return None if mb > used_mb else mb
+
+
+def unified_memory(vm: dict[str, int], memsize_bytes: int, counters: dict[str, str] | None = None,
+                   gpu_bytes: int | None = None) -> dict[str, object]:
+    """RAM in MiB, native pressure, and optional disjoint physical page slices.
+
+    Direct kernel counters define physical use when available. Otherwise retain
+    the legacy anonymous/wired/compressor usage estimate without inventing slices.
+    `gpuUsed` is the GPU driver's own figure (`gpu_bytes`), not wired memory:
+    wired also holds the kernel's and drivers' pages, several GiB on an idle Mac.
+    Without a plausible driver figure the pool stays unsplit (`gpuUsed` 0).
     """
     def to_mb(count: int) -> int:
         return int(round(count * vm["pageSize"] / MB))
@@ -241,12 +265,32 @@ def unified_memory(vm: dict[str, int], memsize_bytes: int) -> dict[str, object]:
         app_pages = max(0, vm["anonymous"] - vm["purgeable"])
     else:  # older vm_stat without an "Anonymous pages" line: fall back to active
         app_pages = vm["active"]
-    gpu_used = to_mb(vm["wired"])
-    cpu_used = to_mb(app_pages + vm["compressed"])
-    used = min(total or float("inf"), gpu_used + cpu_used)
+    used = min(total or float("inf"), to_mb(vm["wired"] + app_pages + vm["compressed"]))
     available = max(0, total - used)
     percentage = int(round(used / total * 100)) if total > 0 else 0
-    oom_risk = "high" if percentage > 85 else "medium" if percentage > 60 else "low"
+    counters = counters or {}
+    pressure = {"1": "normal", "2": "warning", "4": "critical"}.get(counters.get("kern.memorystatus_vm_pressure_level"), "unknown")
+    oom_risk = {"normal": "low", "warning": "medium", "critical": "high"}.get(pressure)
+    physical = None
+    keys = ["vm.page_pageable_internal_count", "vm.page_pageable_external_count", "vm.page_free_count", "vm.page_wired_count", "vm.page_purgeable_count"]
+    if total > 0 and vm.get("compressedAvailable") and all(re.fullmatch(r"\d+", counters.get(key, "")) for key in keys):
+        internal, external, free_pages, wired_pages, purgeable = (int(counters[key]) for key in keys)
+        physical = {
+            "apps": (internal - purgeable) * vm["pageSize"] / MB,
+            "wired": wired_pages * vm["pageSize"] / MB,
+            "compressed": vm["compressed"] * vm["pageSize"] / MB,
+            "cached": (external + purgeable) * vm["pageSize"] / MB,
+            "free": free_pages * vm["pageSize"] / MB,
+        }
+        physical["other"] = total - sum(physical.values())
+        if min(physical.values()) < 0:
+            physical = None
+        else:
+            available = int(round(physical["cached"] + physical["free"]))
+            used = total - available
+            percentage = int(round(used / total * 100))
+    gpu_used = gpu_share_mb(gpu_bytes, used) or 0
+    cpu_used = int(used) - gpu_used
     return {
         "total": total,
         "gpuUsed": gpu_used,
@@ -255,6 +299,8 @@ def unified_memory(vm: dict[str, int], memsize_bytes: int) -> dict[str, object]:
         "available": available,
         "percentage": percentage,
         "oomRisk": oom_risk,
+        "memoryPressure": pressure,
+        "physical": physical,
     }
 
 
@@ -366,10 +412,131 @@ class CpuProbe:
         self._stop.set()
 
 
+class NetworkProbe:
+    """Keeps fresh interface byte counters in the background.
+
+    The whole-sample build takes seconds and SampleCache serves the previous
+    sample while one runs, so counters read inline during a build can be
+    byte-identical across the server's 2 s network polls — the collector diffs
+    them into a measured 0 B/s. `netstat -ib` is a ~10 ms read, so the probe
+    samples it on its own clock and every response can carry moving counters.
+    """
+
+    def __init__(self, interval: float = NETWORK_PROBE_INTERVAL_S):
+        self._interval = max(0.5, interval)
+        self._lock = threading.Lock()
+        self._counters: dict[str, object] | None = None
+        self._iface: str | None = None
+        self._at = 0.0
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._loop, name="network-probe", daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self._interval):
+            try:
+                self._refresh()
+            except Exception:
+                continue  # a failed read keeps the last counters; the age guard decides freshness
+
+    def _refresh(self) -> None:
+        iface = default_interface()
+        if not iface:
+            return
+        counters = parse_netstat_bytes(run(["netstat", "-ib", "-I", iface], timeout=3.0))
+        if counters is None:
+            return
+        with self._lock:
+            self._counters = counters
+            self._iface = iface
+            self._at = time.monotonic()
+
+    def counters_for(self, iface: str | None,
+                     max_age: float = NETWORK_COUNTER_MAX_AGE_S) -> dict[str, object] | None:
+        """Counters sampled for `iface`, or None when absent, stale, or for another link."""
+        with self._lock:
+            counters, probed, at = self._counters, self._iface, self._at
+        if counters is None or not iface or probed != iface:
+            return None
+        if time.monotonic() - at > max_age:
+            return None
+        return counters
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+
+_LAST_DISK_IO: tuple[float, dict[str, tuple[int, int]]] | None = None
+
+
+def parse_ioreg_disk_bytes(text: str) -> dict[str, tuple[int, int]]:
+    """Parse per-device (read_bytes, write_bytes) from `ioreg -r -c IOBlockStorageDriver -k Statistics -l`.
+
+    ioreg prints one `+-o <name> <class ...>` line per node, then that node's
+    properties, then its children; the `+-o` column encodes depth. Scoping every
+    property to the node it appears under keeps the APFS container Statistics
+    sandwiched between them from bleeding into the synthetic media (diskN) and
+    volumes (diskNsM) nested inside the physical tree: a device reports its own
+    counters, and only a whole-disk IOMedia directly under an IOBlockStorageDriver
+    falls back to the driver's raw counters.
+    """
+    by_dev: dict[str, tuple[int, int]] = {}
+    # Open nodes as [+-o column, is IOBlockStorageDriver, BSD Name, Statistics];
+    # when a node closes, whatever remains on the stack is its parent.
+    stack: list[list] = []
+
+    def close(frame: list) -> None:
+        _col, _is_driver, bsd, stats = frame
+        if not bsd:
+            return
+        if stats is not None:
+            by_dev[bsd] = stats
+            return
+        parent = stack[-1] if stack else None
+        if parent is not None and parent[1] and parent[3] is not None and re.fullmatch(r"disk\d+", bsd):
+            by_dev[bsd] = parent[3]
+
+    for line in (text or "").splitlines():
+        if "+-o " in line:
+            col = line.index("+-o")
+            while stack and stack[-1][0] >= col:
+                close(stack.pop())
+            stack.append([col, "<class IOBlockStorageDriver," in line, None, None])
+            continue
+        if not stack:
+            continue
+        if '"Statistics" =' in line:
+            rb = re.search(r'"Bytes(?: read from block device| \(Read\))"=(\d+)', line)
+            wb = re.search(r'"Bytes(?: written to block device| \(Write\))"=(\d+)', line)
+            if rb and wb:
+                stack[-1][3] = (int(rb.group(1)), int(wb.group(1)))
+            continue
+        m = re.search(r'"BSD Name" = "([^"]+)"', line)
+        if m:
+            stack[-1][2] = m.group(1)
+    while stack:
+        close(stack.pop())
+    return by_dev
+
 
 def disk_stats() -> list[dict[str, object]]:
-    """Mounted volumes in MB from `df -k` (the sealed system volume yields to the data volume)."""
-    text = run(["df", "-k", "/", "/System/Volumes/Data"], timeout=3.0)
+    """Mounted volumes in MB from `df -k` (data volume plus mounted /Volumes/*, excluding Recovery/hidden)."""
+    global _LAST_DISK_IO
+    text = run(["df", "-k"], timeout=3.0)
+    ioreg_text = run(["/usr/sbin/ioreg", "-r", "-c", "IOBlockStorageDriver", "-k", "Statistics", "-l"], timeout=3.0)
+    io_by_dev = parse_ioreg_disk_bytes(ioreg_text)
+    now = time.monotonic()
+    prev = _LAST_DISK_IO
+    dt = (now - prev[0]) if prev is not None else 0.0
+    if io_by_dev:
+        _LAST_DISK_IO = (now, io_by_dev)
+
     disks: list[dict[str, object]] = []
     seen_data = "/System/Volumes/Data" in text
     for line in text.splitlines()[1:]:
@@ -382,6 +549,14 @@ def disk_stats() -> list[dict[str, object]]:
             continue
         if mount == "/" and seen_data:
             continue
+        is_data_or_root = mount in ("/", "/System/Volumes/Data")
+        is_external = (
+            mount.startswith("/Volumes/")
+            and mount != "/Volumes/Recovery"
+            and not mount.startswith("/Volumes/.")
+        )
+        if not is_data_or_root and not is_external:
+            continue
         try:
             total_mb = int(round(int(size) / 1024))
             used_mb = int(round(int(used) / 1024))
@@ -389,13 +564,35 @@ def disk_stats() -> list[dict[str, object]]:
             percentage = int(pct.rstrip("%"))
         except ValueError:
             continue
+        if total_mb <= 0 or fsys == "devfs":
+            continue
+        device = fsys.split("/")[-1] or fsys
+        io_key = device if device in io_by_dev else None
+        if io_key is None:
+            # The sealed system root mounts as a snapshot (disk3s1s1) of the System
+            # volume (disk3s1); only the snapshot suffix differs.
+            base_match = re.match(r"^(disk\d+s\d+)", device)
+            if base_match and base_match.group(1) in io_by_dev:
+                io_key = base_match.group(1)
+        if io_key is None:
+            parent_match = re.match(r"^(disk\d+)", device)
+            io_key = parent_match.group(1) if parent_match and parent_match.group(1) in io_by_dev else None
+        read_speed = 0
+        write_speed = 0
+        if io_key and prev is not None and dt > 0 and io_key in prev[1]:
+            prev_rb, prev_wb = prev[1][io_key]
+            cur_rb, cur_wb = io_by_dev[io_key]
+            read_speed = max(0, int(round((cur_rb - prev_rb) / dt)))
+            write_speed = max(0, int(round((cur_wb - prev_wb) / dt)))
         disks.append({
-            "device": fsys.split("/")[-1] or fsys,
+            "device": device,
             "label": mount,
             "total": total_mb,
             "used": used_mb,
             "available": avail_mb,
             "percentage": percentage,
+            "readSpeed": read_speed,
+            "writeSpeed": write_speed,
         })
     return disks
 
@@ -422,15 +619,21 @@ def parse_netstat_bytes(text: str) -> dict[str, object] | None:
     return None
 
 
-def network_stats() -> tuple[dict[str, object] | None, list[str]]:
-    """Primary interface counters + address, or None when the Mac has no route."""
+def network_stats(probe: "NetworkProbe | None" = None) -> tuple[dict[str, object] | None, list[str]]:
+    """Primary interface counters + address, or None when the Mac has no route.
+
+    With a probe, counters come from its background read so a slow build never
+    serves the same bytes twice; without one (`--once`), they are read inline.
+    """
     notes: list[str] = []
     iface = default_interface()
     if not iface:
         notes.append("no default route")
         return None, notes
-    text = run(["netstat", "-ib", "-I", iface], timeout=3.0)
-    counters = parse_netstat_bytes(text)
+    counters = probe.counters_for(iface) if probe else None
+    if counters is None:
+        text = run(["netstat", "-ib", "-I", iface], timeout=3.0)
+        counters = parse_netstat_bytes(text)
     if counters is None:
         notes.append(f"no link counters for {iface}")
         return None, notes
@@ -1114,6 +1317,7 @@ def parse_pmset_therm(text: str) -> dict[str, object]:
 
 def collect_snapshot(inventory: dict[str, object], *, allow_powermetrics: bool,
                      cpu_probe: CpuProbe | None = None,
+                     network_probe: NetworkProbe | None = None,
                      procs: dict[int, dict[str, object]] | None = None,
                      listeners: dict[int, list[dict[str, object]]] | None = None,
                      elevated: bool | None = None,
@@ -1135,12 +1339,15 @@ def collect_snapshot(inventory: dict[str, object], *, allow_powermetrics: bool,
         unavailable.append({"metric": "cpu.perCore", "reason": "install psutil for per-core readings"})
 
     vm = parse_vm_stat(run(["vm_stat"], timeout=3.0))
-    memsize = sysctl_read(["hw.memsize", "vm.swapusage"])
-    memory = unified_memory(vm, int(memsize.get("hw.memsize") or 0))
+    memsize = sysctl_read(["hw.memsize", "vm.swapusage", "vm.page_pageable_internal_count", "vm.page_pageable_external_count", "vm.page_free_count", "vm.page_wired_count", "vm.page_purgeable_count", "kern.memorystatus_vm_pressure_level"])
+    gpu_bytes = gpu_in_use_bytes()
+    memory = unified_memory(vm, int(memsize.get("hw.memsize") or 0), memsize, gpu_bytes)
+    if gpu_share_mb(gpu_bytes, memory["used"]) is None:
+        unavailable.append({"metric": "memory.gpu", "reason": "GPU driver memory (ioreg IOAccelerator) unavailable or implausible"})
     memory["swap"] = parse_swap_usage(memsize.get("vm.swapusage"))
     memory["source"] = "vm_stat"
 
-    network, network_notes = network_stats()
+    network, network_notes = network_stats(network_probe)
     for note in network_notes:
         unavailable.append({"metric": "network", "reason": note})
     reachability = probe_reachability()
@@ -1233,14 +1440,18 @@ class SampleCache:
 
     Collection does not hold the request lock. A probe that is still running
     serves the previous sample (or a short collecting snapshot) so /metrics
-    cannot wedge behind one blocked command.
+    cannot wedge behind one blocked command. Interface byte counters ride a
+    background NetworkProbe, so even a served-stale sample carries counters
+    that advance between the server's polls.
     """
 
     def __init__(self, inventory: dict[str, object], allow_powermetrics: bool,
-                 cpu_probe: CpuProbe | None = None, ttl: float = SAMPLE_TTL_S):
+                 cpu_probe: CpuProbe | None = None, network_probe: NetworkProbe | None = None,
+                 ttl: float = SAMPLE_TTL_S):
         self._inventory = inventory
         self._allow_powermetrics = allow_powermetrics
         self._cpu_probe = cpu_probe
+        self._network_probe = network_probe
         self._ttl = ttl
         self._lock = threading.Lock()
         self._sample: dict[str, object] | None = None
@@ -1253,6 +1464,7 @@ class SampleCache:
         age = max(0, time.monotonic() - self._at)
         stale = age >= self._ttl
         response = {**self._sample, "sampleAgeSeconds": age, "sampleStale": stale}
+        response = self._overlay_network_counters(response)
         if stale:
             response["unavailable"] = [
                 *self._sample.get("unavailable", []),
@@ -1260,12 +1472,38 @@ class SampleCache:
             ]
         return response
 
+    def _overlay_network_counters(self, response: dict[str, object]) -> dict[str, object]:
+        """Stamp the probe's latest byte counters onto the served sample.
+
+        The cached sample can be seconds old (serve-stale while a build runs),
+        and a server polling network faster than the build diffs the same
+        counters twice into a measured 0 B/s. The probe's read is never older
+        than its interval, so every response carries moving counters. The
+        cached sample itself is left untouched — responses are fresh dicts.
+        """
+        probe = self._network_probe
+        network = response.get("network")
+        if probe is None or not isinstance(network, dict):
+            return response
+        interfaces = network.get("interfaces")
+        if not isinstance(interfaces, list) or not interfaces or not isinstance(interfaces[0], dict):
+            return response
+        counters = probe.counters_for(interfaces[0].get("name"))
+        if counters is None:
+            return response
+        primary = dict(interfaces[0])
+        primary["rxBytes"] = counters["rxBytes"]
+        primary["txBytes"] = counters["txBytes"]
+        network = {**network, "interfaces": [primary, *interfaces[1:]]}
+        return {**response, "network": network}
+
     def _collect(self) -> None:
         try:
             sample = collect_snapshot(
                 self._inventory,
                 allow_powermetrics=self._allow_powermetrics,
                 cpu_probe=self._cpu_probe,
+                network_probe=self._network_probe,
             )
         except Exception:
             sample = None
@@ -1479,17 +1717,20 @@ def main(argv: list[str] | None = None) -> int:
     allow_powermetrics = args.powermetrics or os.geteuid() == 0
 
     if args.serve:
-        probe = CpuProbe(interval=args.sample_interval)
-        probe.start()
+        cpu_probe = CpuProbe(interval=args.sample_interval)
+        cpu_probe.start()
+        network_probe = NetworkProbe()
+        network_probe.start()
         try:
             serve(
                 args.host,
                 args.port,
-                SampleCache(inventory, allow_powermetrics, probe),
+                SampleCache(inventory, allow_powermetrics, cpu_probe, network_probe),
                 build_runtime_control(inventory, Path(args.control)),
             )
         finally:
-            probe.stop()
+            network_probe.stop()
+            cpu_probe.stop()
         return 0
 
     snapshot = collect_snapshot(inventory, allow_powermetrics=allow_powermetrics)

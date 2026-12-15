@@ -22,6 +22,9 @@ export const BACKEND_LABELS = Object.freeze({
   locals: "Locals",
   splash: "Splash",
   pico: "Pico",
+  ignis: "ignis",
+  infernix: "infernix",
+  "llama-swap": "llama-swap",
 });
 
 /**

@@ -7,6 +7,8 @@ import {
   MacSystemCollector,
   parseBootTime,
   parseDf,
+  parseIoregDiskBytes,
+  parseMacTemps,
   parseNetstatBytes,
   parsePowermetrics,
   parseSwapUsage,
@@ -22,8 +24,9 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const fx = (name) => fs.readFileSync(path.join(here, "fixtures", "mac", name), "utf8");
 
 const SECTION = "__SPARKDASH_SECTION__";
-const snapshotOutput = ({ netstat = fx("netstat.txt") } = {}) =>
+const snapshotOutput = ({ netstat = fx("netstat.txt"), gpuMemory = null } = {}) =>
   [
+    ...(gpuMemory == null ? [] : [`${SECTION}gpu_memory`, gpuMemory]),
     `${SECTION}sysctl`,
     fx("sysctl.txt"),
     `${SECTION}vm_stat`,
@@ -57,12 +60,12 @@ test("vm_stat and memsize give unified memory in MB", () => {
   assert.equal(vm.anonymous, 533845);
   const mem = unifiedMemoryFromVmStat(vm, parseSysctl(fx("sysctl.txt"))["hw.memsize"]);
   assert.equal(mem.total, 262144);
-  assert.equal(mem.gpuUsed, 185502);
-  assert.equal(mem.cpuUsed, 9802);
+  assert.equal(mem.gpuUsed, 0, "wired memory is not the GPU's share; the pool stays unsplit");
+  assert.equal(mem.cpuUsed, 195304);
   assert.equal(mem.used, 195304);
   assert.equal(mem.available, 66840);
   assert.equal(mem.percentage, 75);
-  assert.equal(mem.oomRisk, "medium");
+  assert.equal(mem.oomRisk, null);
 });
 
 test("an idle MLX model that macOS un-wired still counts as memory in use", () => {
@@ -70,8 +73,6 @@ test("an idle MLX model that macOS un-wired still counts as memory in use", () =
   // from wired to anonymous app memory; nothing was freed.
   const vm = parseVmStat(fx("vm_stat-unwired.txt"));
   const mem = unifiedMemoryFromVmStat(vm, parseSysctl(fx("sysctl.txt"))["hw.memsize"]);
-  assert.equal(mem.gpuUsed, 4585);
-  assert.equal(mem.cpuUsed, 192794);
   assert.equal(mem.used, 197379);
   assert.equal(mem.available, 64765);
   assert.equal(mem.percentage, 75);
@@ -81,7 +82,7 @@ test("vm_stat without an Anonymous pages line falls back to active pages", () =>
   const vm = parseVmStat(fx("vm_stat.txt").replace(/^Anonymous pages:.*$/m, ""));
   assert.equal(vm.anonymous, 0);
   const mem = unifiedMemoryFromVmStat(vm, parseSysctl(fx("sysctl.txt"))["hw.memsize"]);
-  assert.equal(mem.cpuUsed, 12090);
+  assert.equal(mem.used, 197592); // wired + active + compressor
 });
 
 test("sysctl, boot time and swap parse", () => {
@@ -106,6 +107,67 @@ test("df picks the data volume over the sealed system volume", () => {
   assert.equal(disks[0].used, 456405);
   assert.equal(disks[0].available, 450651);
   assert.equal(disks[0].percentage, 51);
+});
+
+test("df includes external /Volumes/* drives and skips system/recovery/pseudo mounts", () => {
+  const sample = [
+    "Filesystem         1024-blocks      Used  Available Capacity iused       ifree %iused  Mounted on",
+    "/dev/disk3s1s1       482746452  13433800  309939412     5%  486811  3099394120    0%   /",
+    "devfs                      205       205          0   100%     711           0  100%   /dev",
+    "/dev/disk3s6         482746452   4194324  309939412     2%       4  3099394120    0%   /System/Volumes/VM",
+    "/dev/disk3s5         482746452 143185356  309939412    32% 2073200  3099394120    0%   /System/Volumes/Data",
+    "map auto_home                0         0          0   100%       0           0     -   /System/Volumes/Data/home",
+    "/dev/disk3s3         482746452   1938708  309939412     1%      59  3099394120    0%   /Volumes/Recovery",
+    "/dev/disk5s1        1953394756 150374752 1802727180     8%  861492 18027271800    0%   /Volumes/MacData",
+    "/dev/disk6s1        1048576000 104857600  943718400    10%     100  9437184000    0%   /Volumes/My 2TB Drive",
+  ].join("\n");
+  const disks = parseDf(sample);
+  assert.deepEqual(
+    disks.map((d) => ({ device: d.device, label: d.label })),
+    [
+      { device: "disk3s5", label: "/System/Volumes/Data" },
+      { device: "disk5s1", label: "/Volumes/MacData" },
+      { device: "disk6s1", label: "/Volumes/My 2TB Drive" },
+    ]
+  );
+  assert.equal(disks[1].total, 1907612);
+});
+
+test("parseIoregDiskBytes parses per-volume and driver fallback counters regardless of property order", () => {
+  const sample = [
+    "+-o IOBlockStorageDriver  <class IOBlockStorageDriver, id 0x1>",
+    '  |   "Statistics" = {"Bytes (Read)"=1000,"Bytes (Write)"=2000}',
+    "  +-o External Media  <class IOMedia, id 0x2>",
+    '    |   "BSD Name" = "disk6"',
+    "+-o Data@5  <class AppleAPFSVolume, id 0x3>",
+    '  |   "BSD Name" = "disk3s5"',
+    '  |   "Statistics" = {"Bytes read from block device"=5000,"Bytes written to block device"=6000}',
+  ].join("\n");
+  const parsed = parseIoregDiskBytes(sample);
+  assert.deepEqual(parsed.get("disk6"), { readBytes: 1000, writeBytes: 2000 });
+  assert.deepEqual(parsed.get("disk3s5"), { readBytes: 5000, writeBytes: 6000 });
+});
+
+test("parseIoregDiskBytes scopes stats to nodes in nested APFS trees", () => {
+  // Real `ioreg -r -c IOBlockStorageDriver -k Statistics -l` shape (Mac mini,
+  // trimmed to two trees): driver -> whole-disk IOMedia -> partition scheme ->
+  // APFS container scheme/media/container -> synthetic media -> volumes.
+  const parsed = parseIoregDiskBytes(fx("ioreg.txt"));
+  // Whole-disk IOMedia directly under each IOBlockStorageDriver inherits the
+  // driver's raw counters (Samsung 970 EVO Plus 2TB, then the internal APPLE SSD).
+  assert.deepEqual(parsed.get("disk4"), { readBytes: 626916917248, writeBytes: 423416738304 });
+  assert.deepEqual(parsed.get("disk0"), { readBytes: 4387984588800, writeBytes: 1780303220736 });
+  // APFS volumes report their own Statistics wherever the properties sit.
+  assert.deepEqual(parsed.get("disk5s1"), { readBytes: 623817478144, writeBytes: 417254617088 });
+  assert.deepEqual(parsed.get("disk1s1"), { readBytes: 2146304, writeBytes: 20480 });
+  // Plain partitions (EFI/MSR/data) and synthetic container media have no
+  // Statistics of their own and must not inherit any.
+  for (const absent of ["disk4s1", "disk4s2", "disk4s3", "disk5", "disk1"]) {
+    assert.equal(parsed.has(absent), false, `${absent} should not be attributed`);
+  }
+  // The AppleAPFSContainerScheme counters belong to a node without a BSD Name
+  // and must not land on any device.
+  assert.equal([...parsed.values()].some((s) => s.readBytes === 626770640896), false);
 });
 
 test("netstat link row gives byte counters", () => {
@@ -140,9 +202,11 @@ test("section splitting keeps each command's output", () => {
 });
 
 test("collector batches non-sudo reads into one SSH call and maps shapes", async () => {
-  const { collector, calls } = collectorWith((cmd) =>
-    cmd.includes("powermetrics") ? fx("powermetrics-busy.txt") : snapshotOutput()
-  );
+  const { collector, calls } = collectorWith((cmd) => {
+    if (cmd.includes("powermetrics")) return fx("powermetrics-busy.txt");
+    if (cmd.includes("python3")) return fx("mactemp.json");
+    return snapshotOutput();
+  });
   const [cpu, ram, um, storage, gpu] = await Promise.all([
     collector.collectCpu(),
     collector.collectRam(),
@@ -150,14 +214,24 @@ test("collector batches non-sudo reads into one SSH call and maps shapes", async
     collector.collectStorage(),
     collector.collectGpu(),
   ]);
-  assert.equal(calls.filter((c) => !c.includes("powermetrics")).length, 1);
+  // Two distinct remote programs, not two calls per collector: the batched shell
+  // snapshot and the temperature probe. Both run unprivileged, and collectCpu and
+  // collectGpu share one probe call through the in-flight dedup.
+  assert.equal(calls.filter((c) => !c.includes("powermetrics") && !c.includes("python3")).length, 1);
+  assert.equal(calls.filter((c) => c.includes("python3")).length, 1);
   assert.equal(cpu.usage, 4);
+  assert.equal(cpu.temperature, 48.49);
+  assert.equal(cpu.temperatureSource, "smc", "the sensor group that answered is forwarded for the panel tooltip");
+  assert.equal(cpu.temperatureLabel, "CPU", "unset, CpuPanel would label this an ACPI/board thermal zone");
   assert.equal(ram.total, 262144);
   assert.equal(ram.swap.used, 78);
-  assert.equal(um.gpuUsed, 185502);
+  assert.equal(um.gpuUsed, 0, "no GPU driver figure in this snapshot");
+  assert.equal(um.cpuUsed, um.used);
   assert.deepEqual(um.bandwidth, { current: 0, peak: 0 });
   assert.equal(storage[0].label, "/System/Volumes/Data");
   assert.equal(gpu.usage, 100);
+  assert.equal(gpu.temperature, 52.61, "GPU die temperature comes from AppleSMC Tg* in the same probe call");
+  assert.deepEqual(gpu.unavailable, [], "a real reading clears the unavailable reason");
   assert.equal(gpu.power.draw, 84.9);
   assert.equal(gpu.power.systemDraw, 90);
   assert.equal(gpu.vram.total, 262144);
@@ -165,6 +239,22 @@ test("collector batches non-sudo reads into one SSH call and maps shapes", async
   assert.equal(gpu.throttle.smClockMHz, 1620);
   assert.equal(gpu.powermetricsAvailable, true);
   assert.equal((await collector.collectCpu()).draw, 5.1);
+});
+
+test("the GPU's share of unified memory is the driver's figure, not wired memory", async () => {
+  const gpuMemory = '"In use system memory"=104857600\n"In use system memory"=52428800';
+  const { collector, calls } = collectorWith((cmd) =>
+    cmd.includes("powermetrics") ? "" : snapshotOutput({ gpuMemory })
+  );
+  const um = await collector.collectUnifiedMemory();
+  assert.match(calls[0], /IOAccelerator/);
+  assert.equal(um.gpuUsed, 150);
+  assert.equal(um.cpuUsed, um.used - 150);
+
+  const implausible = collectorWith(() => snapshotOutput({ gpuMemory: '"In use system memory"=999999999999999' }));
+  const unsplit = await implausible.collector.collectUnifiedMemory();
+  assert.equal(unsplit.gpuUsed, 0, "a figure above the pool's use leaves it unsplit");
+  assert.equal(unsplit.cpuUsed, unsplit.used);
 });
 
 test("network speeds come from counter deltas between samples", async () => {
@@ -196,6 +286,39 @@ test("sudo refusal leaves GPU fields at defaults and backs off", async () => {
   collector._snapshotCache = null;
   await collector.collectGpu();
   assert.equal(calls.filter((c) => c.includes("powermetrics")).length, 1);
+});
+
+test("parseMacTemps keeps plausible readings and rejects everything else", () => {
+  assert.deepEqual(parseMacTemps(fx("mactemp.json")), {
+    cpu: { celsius: 48.49, sensors: 36, source: "smc" },
+    gpu: { celsius: 52.61, sensors: 84, source: "smc" },
+  });
+  assert.equal(parseMacTemps("SPARKDASH_PYTHON3_UNAVAILABLE"), null);
+  assert.equal(parseMacTemps(""), null);
+  assert.equal(parseMacTemps("not json"), null);
+  assert.equal(parseMacTemps('{"ok":false,"error":"no AppleSMC temperature sensor produced a reading"}'), null);
+  // Outside the plausible band is a broken sensor, not a very cold or hot Mac.
+  assert.equal(parseMacTemps('{"ok":true,"gpu":{"celsius":900,"sensors":3}}'), null);
+  // An empty GPU group stays null rather than inheriting the CPU number, and a
+  // probe that omits `source` yields null instead of an invented label.
+  assert.deepEqual(parseMacTemps('{"ok":true,"cpu":{"celsius":44.2,"sensors":12}}'), {
+    cpu: { celsius: 44.2, sensors: 12, source: null },
+    gpu: null,
+  });
+});
+
+test("an unavailable HID probe leaves CPU temperature null and backs off", async () => {
+  const { collector, calls } = collectorWith((cmd) => {
+    if (cmd.includes("python3")) return "SPARKDASH_PYTHON3_UNAVAILABLE";
+    if (cmd.includes("powermetrics")) return "";
+    return snapshotOutput();
+  });
+  const cpu = await collector.collectCpu();
+  assert.equal(cpu.temperature, null);
+  assert.equal(cpu.usage, 4, "the unprivileged snapshot still works without the probe");
+  collector._snapshotCache = null;
+  await collector.collectCpu();
+  assert.equal(calls.filter((c) => c.includes("python3")).length, 1);
 });
 
 test("malformed or failing output returns default shapes without throwing", async () => {

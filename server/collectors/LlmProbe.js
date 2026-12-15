@@ -18,8 +18,23 @@ const TUNNEL_DROP_AFTER_FAILURES = 5;
 const TUNNEL_RETRY_MIN_MS = 60_000;
 const TUNNEL_RETRY_MAX_MS = 15 * 60_000;
 const REDETECT_INTERVAL_MS = 60_000;
+/**
+ * Longest gap between two ignis counter reads that still yields a rate. A unit's ports are
+ * probed as one round that waits for its slowest port, so a stopped engine on another port
+ * that times out stretches every round to about 10 s; the delta over the real elapsed time
+ * is still the true average rate, and a 10 s cut-off would discard nearly every sample.
+ */
+const IGNIS_MAX_SAMPLE_GAP_SEC = 30;
 /** How long a vLLM `/version` answer is reused before it is asked for again. */
 const ENGINE_VERSION_TTL_MS = 10 * 60_000;
+/**
+ * How long a completed-request llama.cpp/halogen rate stays published after the engine goes
+ * idle. Those engines advance their token counters only when a request finishes, so the
+ * instantaneous delta is zero for every poll in between; publishing that zero made the decode
+ * tile flicker to 0 under constant load. The last measured rate is held while the engine
+ * reports work in flight and decays to 0 after this many idle seconds.
+ */
+const LLAMA_CPP_RATE_HOLD_SEC = 15;
 
 // ─── Stream-sample (engines without gauges, e.g. Pico) ────
 // An engine that publishes no counters offers no honest live rate. When the
@@ -57,7 +72,7 @@ const TENSORFOLD_CACHED_PROMPT_COUNTERS = [
   "prefix_cache_hits_total",
 ];
 /** owned_by values that are exactly an engine's own name (each is also its backend type). */
-const OWNED_BY_ENGINES = new Set(["locals", "splash", "tensorfold", "ds4", "sglang", "exl3", "q27", "freetoken", "radiance", "ninfer"]);
+const OWNED_BY_ENGINES = new Set(["locals", "splash", "tensorfold", "ds4", "sglang", "exl3", "q27", "freetoken", "radiance", "ninfer", "ignis", "infernix", "llama-swap"]);
 /** Current SGLang names first. Deprecated aliases still work but log a warning per hit. */
 const SGLANG_SERVER_INFO_PATHS = ["/server_info", "/get_server_info"];
 const SGLANG_MODEL_INFO_PATHS = ["/model_info", "/get_model_info"];
@@ -110,6 +125,24 @@ export function normalizeModelId(id) {
   return s;
 }
 
+/**
+ * Port of a llama-swap `/running` entry's `proxy` when the engine listens on the same machine as
+ * llama-swap (plain http on loopback), else null: an engine elsewhere is not this unit's to probe.
+ * @param {unknown} proxy
+ * @returns {number | null}
+ */
+export function llamaSwapEnginePort(proxy) {
+  let url;
+  try {
+    url = new URL(String(proxy));
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:") return null;
+  if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return null;
+  return Number(url.port) || null;
+}
+
 /** True when `id` looks like a Hugging Face hub cache directory (models--org--name). */
 export function isHfHubCachePath(id) {
   if (id == null) return false;
@@ -158,9 +191,23 @@ export class LlmProbe {
     this._tunnelOpening = false;
     /** Replaceable in tests. */
     this._openTunnel = openSshLlmTunnel;
+    /** Probe of the engine behind a llama-swap on this port (see _probeLlamaSwap); null otherwise. */
+    this._engineProbe = null;
+    /** Builds that probe; replaceable in tests. */
+    this._newEngineProbe = (enginePort) =>
+      new LlmProbe(this.spark, enginePort, {
+        ...options,
+        // A bench or Showcase runs against this (llama-swap) port, not the engine's.
+        liveDecodeTps: this._liveDecodeTps ? () => this._liveDecodeTps(this.port) : undefined,
+        // The engine probe never follows another llama-swap: two whose /running point at each
+        // other would otherwise build probes without end.
+        nestedEngine: true,
+      });
+    /** True for the probe of the engine behind a llama-swap. */
+    this._nestedEngine = options.nestedEngine === true;
 
     // State
-    this.backendType = null; // 'vllm' | 'llama.cpp' | 'sglang' | 'lmstudio' | 'ollama' | 'ds4' | 'exl3' | 'q27' | 'tensorfold' | 'ninfer' | 'freetoken' | 'radiance' | 'strata' | 'flare' | 'pico' | null
+    this.backendType = null; // 'vllm' | 'llama.cpp' | 'sglang' | 'lmstudio' | 'ollama' | 'ds4' | 'exl3' | 'q27' | 'tensorfold' | 'ninfer' | 'freetoken' | 'radiance' | 'strata' | 'flare' | 'pico' | 'llama-swap' | null
     this.serverIsOpenAI = null; // true = OpenAI-compatible
     /** Whether /v1/models (or /slots) answered without credentials. null = unknown. */
     this.authOpen = null;
@@ -189,6 +236,16 @@ export class LlmProbe {
     this.slotState = new Map();
     this._mlxServeLive = null;
     this.lastTokenCounts = { input: 0, output: 0 };
+    /** Previous llama.cpp `/metrics` process-time counters, used for exact tok/s. */
+    this._llamaCppSeconds = null;
+    /** Last measured llama.cpp/halogen decode rate, republished while work is in flight. */
+    this._llamaCppLastGenTps = 0;
+    /** Last measured llama.cpp/halogen prefill rate, republished while work is in flight. */
+    this._llamaCppLastPrefillTps = 0;
+    /** Last cached/uncached prefill split, republished while work is in flight. */
+    this._llamaCppLastSplit = { cached: 0, uncached: 0 };
+    /** Seconds since the last poll that measured a positive token delta. */
+    this._llamaCppRateAgeSec = Number.POSITIVE_INFINITY;
     /** True once a real sample has seeded `lastTokenCounts`; a delta before that is a lifetime total. */
     this._tokenCountsSeeded = false;
     /** TensorFold: first /health sample with counters seeds the baseline (lifetime total is not a rate). */
@@ -269,6 +326,14 @@ export class LlmProbe {
      */
     this.totalCachedTokens = null;
     /**
+     * Which counter totalCachedTokens was read from, when a backend can switch
+     * between counters of different scale (SGLang: "sglang:request",
+     * "sglang:realtime", "sglang:server-info"). The token ledger re-baselines
+     * the cached counter instead of crediting the jump when it changes (#448).
+     * null for backends with a single cached counter.
+     */
+    this.totalCachedTokensSource = null;
+    /**
      * TensorFold live prompt-position gauge (`tensorfold:prefill_progress_tokens`):
      * tokens of the prompt currently being prefilled. null when the build does not
      * publish it or the last full /metrics scrape failed.
@@ -283,6 +348,14 @@ export class LlmProbe {
     // vLLM inference metrics from /metrics (null when not vLLM / missing series)
     // Metric names follow stock vLLM Prometheus exposition (versions may differ).
     this.kvCacheUsage = null; // 0–1 fraction
+    this.kvPoolUsage = null;
+    /**
+     * What `kvCacheUsage` is a share of, for the backends that also report `kvCacheTokens`:
+     * "pool" when it is the used fraction of that pool (vLLM, FreeToken), so ratio × pool is
+     * the pool's used tokens; "stream" for TensorFold, whose ratio is one stream's cache over
+     * that stream's own context window (#348). null for every other backend.
+     */
+    this.kvCacheUsageBasis = null;
     /**
      * TensorFold's own cache observation (`/health.live.cache`), kept as a distinct group:
      * { status, pool, promptState, ... }. Null when the endpoint is not a TensorFold engine,
@@ -291,15 +364,20 @@ export class LlmProbe {
      * @type {object | null}
      */
     this.cache = null;
-    /**
-     * Cumulative TTFT / request-latency histogram buckets from the same TensorFold /metrics
-     * read, for the history sampler to difference into window quantiles. Null when absent.
-     * @type {{ ttft: { edges: number[], counts: number[] }, latency: { edges: number[], counts: number[] } } | null}
-     */
+    /** TensorFold multi-rank topology, per-node disk tiers and pair health. @type {object | null} */
+    this.cluster = null;
+    /** TensorFold TTFT/latency histogram buckets for window quantiles. @type {object | null} */
     this.cacheHistograms = null;
-    /** Allocated KV-cache pool, tokens (vLLM `cache_config_info`). */
+    /**
+     * Allocated KV-cache pool, tokens. vLLM `cache_config_info`; TensorFold
+     * `kv_shard_parts × kv_shard_part_rows` (the engine's own shard math, #348).
+     */
     this.kvCacheTokens = null;
-    /** Free tokens in that pool. null until both pool size and usage are known. */
+    /**
+     * Free tokens in that pool. vLLM derives it from the pool usage; TensorFold
+     * sums `kv_shard_part_free` (rows nothing holds, kept prompt states
+     * included — the per-stream usage ratio never derives a pool figure).
+     */
     this.kvCacheTokensAvailable = null;
     /** Allocated KV-cache pool, bytes. */
     this.kvCacheMemoryBytes = null;
@@ -321,6 +399,31 @@ export class LlmProbe {
     this.itlP95Seconds = null;
     /** Speculative/MTP acceptance rate 0–1 (accepted/drafted). */
     this.mtpAcceptanceRate = null;
+
+    // Raw cumulative counters; the history sampler differences them per bucket.
+    this.prefillSecondsTotal = null;
+    this.prefillCountTotal = null;
+    this.decodeSecondsTotal = null;
+    this.decodeCountTotal = null;
+    this.ttftSecondsTotal = null;
+    this.ttftCountTotal = null;
+    this.latencySecondsTotal = null;
+    this.latencyCountTotal = null;
+    this.tpotSecondsTotal = null;
+    this.tpotCountTotal = null;
+    this.decodeRoundsTotal = null;
+    this.prefixCacheQueriesTotal = null;
+    this.prefixCacheHitsTotal = null;
+    this.mtpDraftedTotal = null;
+    this.mtpAcceptedTotal = null;
+    this.deviceMemoryBytes = null;
+    this.deviceMemoryPeakBytes = null;
+    this.clientDisconnectionsTotal = null;
+    /** Mean request latency from the cumulative latency histogram. */
+    this.requestLatencySeconds = null;
+    /** P95 prefill/decode request time from the same histograms. */
+    this.prefillP95Seconds = null;
+    this.decodeP95Seconds = null;
     /**
      * False when the engine answered but this poll's stats could not be read (an error status, or a body with no
      * counters). The rates are then unknown, not zero: history, Prometheus and the UI leave them out.
@@ -334,6 +437,10 @@ export class LlmProbe {
     this._localsBase = null;
     /** Splash: the last scrape's decode and prefill counters; null until one is read. */
     this._splashBase = null;
+    /** ignis: the last scrape's emitted-token counter; null until one is read. */
+    this._ignisBase = null;
+    /** Previous `infernix_prefill_tokens_total`, the baseline for the windowed prefill rate. */
+    this.lastComputedPrefill = null;
 
     this._consecutiveFailures = 0;
     this._lastDetectAt = 0;
@@ -455,7 +562,11 @@ export class LlmProbe {
         this._lastDetectAt = Date.now();
       }
 
-      if (this.serverIsOpenAI === false) {
+      if (this.backendType === "llama-swap") {
+        const snap = await this._probeLlamaSwap();
+        this._noteSuccess();
+        return snap;
+      } else if (this.serverIsOpenAI === false) {
         const snap = await this._probeLlamaCpp();
         this._noteSuccess();
         return snap;
@@ -537,6 +648,7 @@ export class LlmProbe {
   /** Release the SSH forward (monitor stopped, port removed). */
   dispose() {
     this._closeTunnel();
+    this._dropEngineProbe();
     this.baseUrl = this._directBase;
   }
 
@@ -558,7 +670,37 @@ export class LlmProbe {
     this._seedNext = true;
   }
 
+  /**
+   * Clear the cumulative counters that only a full /metrics scrape refreshes.
+   * A scrape that answers without one of them must report unknown, not repeat
+   * the previous poll's value.
+   */
+  _clearCumulativeCounters() {
+    this.prefillSecondsTotal = null;
+    this.prefillCountTotal = null;
+    this.decodeSecondsTotal = null;
+    this.decodeCountTotal = null;
+    this.ttftSecondsTotal = null;
+    this.ttftCountTotal = null;
+    this.latencySecondsTotal = null;
+    this.latencyCountTotal = null;
+    this.tpotSecondsTotal = null;
+    this.tpotCountTotal = null;
+    this.decodeRoundsTotal = null;
+    this.prefixCacheQueriesTotal = null;
+    this.prefixCacheHitsTotal = null;
+    this.mtpDraftedTotal = null;
+    this.mtpAcceptedTotal = null;
+    this.deviceMemoryBytes = null;
+    this.deviceMemoryPeakBytes = null;
+    this.clientDisconnectionsTotal = null;
+    this.requestLatencySeconds = null;
+    this.prefillP95Seconds = null;
+    this.decodeP95Seconds = null;
+  }
+
   _resetDetection() {
+    this._dropEngineProbe();
     this.serverIsOpenAI = null;
     this.backendType = null;
     this.authOpen = null;
@@ -580,10 +722,13 @@ export class LlmProbe {
     this.totalOutputTokens = 0;
     this.totalPromptTokens = null;
     this.totalCachedTokens = null;
+    this.totalCachedTokensSource = null;
     this.prefillProgressTokens = null;
     this.generationProgressTokens = null;
     this.kvCacheUsage = null;
+    this.kvPoolUsage = null;
     this.cache = null;
+    this.cluster = null;
     this.cacheHistograms = null;
     this._clearEngineMemory();
     this.requestsRunning = null;
@@ -595,14 +740,43 @@ export class LlmProbe {
     this.e2eP95Seconds = null;
     this.itlP95Seconds = null;
     this.mtpAcceptanceRate = null;
+    this.prefillSecondsTotal = null;
+    this.prefillCountTotal = null;
+    this.decodeSecondsTotal = null;
+    this.decodeCountTotal = null;
+    this.ttftSecondsTotal = null;
+    this.ttftCountTotal = null;
+    this.latencySecondsTotal = null;
+    this.latencyCountTotal = null;
+    this.tpotSecondsTotal = null;
+    this.tpotCountTotal = null;
+    this.decodeRoundsTotal = null;
+    this.prefixCacheQueriesTotal = null;
+    this.prefixCacheHitsTotal = null;
+    this.mtpDraftedTotal = null;
+    this.mtpAcceptedTotal = null;
+    this.deviceMemoryBytes = null;
+    this.deviceMemoryPeakBytes = null;
+    this.clientDisconnectionsTotal = null;
+    this.requestLatencySeconds = null;
+    this.prefillP95Seconds = null;
+    this.decodeP95Seconds = null;
     this.measurementValid = true;
     this.measurementError = null;
     this._seedNext = false;
     this._localsBase = null;
     this._splashBase = null;
+    this._ignisBase = null;
+    /** Previous `infernix_prefill_tokens_total`, the baseline for the windowed prefill rate. */
+    this.lastComputedPrefill = null;
     this.slotState.clear();
     this._mlxServeLive = null;
     this.lastTokenCounts = { input: 0, output: 0 };
+    this._llamaCppSeconds = null;
+    this._llamaCppLastGenTps = 0;
+    this._llamaCppLastPrefillTps = 0;
+    this._llamaCppLastSplit = { cached: 0, uncached: 0 };
+    this._llamaCppRateAgeSec = Number.POSITIVE_INFINITY;
     // The counters restart from zero, so the next poll may only seed them. The
     // per-backend `dtSec < 10` guards cover the poll whose clock is still zero;
     // `_tokenCountsSeeded` covers the poll after a failed read, which advances the
@@ -669,14 +843,34 @@ export class LlmProbe {
       try {
         const healthRes = await this._fetch(`${this.baseUrl}/health`);
         if (healthRes.ok) {
-          const health = await healthRes.json();
-          if (health?.service === "strata") {
+          let health = await healthRes.json();
+          const isPlain = (v) => v != null && typeof v === "object" && !Array.isArray(v);
+          let mayaShape = false;
+          let fingerprintRead = false;
+          if (isPlain(health) && health.service === undefined &&
+            health.status === "ok" && health.max_context != null) {
+            mayaShape = true;
+            try {
+              const statusRes = await this._fetch(`${this.baseUrl}/v1/status`);
+              if (statusRes.ok) {
+                const st = await statusRes.json();
+                fingerprintRead = isPlain(st);
+                if (isPlain(st) && st.service) health = st;
+              }
+            } catch {}
+          }
+          if (health?.service === "strata" || health?.service === "maya") {
             this.serverIsOpenAI = true;
             this.backendType = "strata";
+            const serving = health?.concurrency?.serving;
+            this._strataStatusCapacity =
+              typeof serving === "number" && Number.isFinite(serving) && serving > 0
+                ? Math.round(serving)
+                : null;
             return;
           }
-          // A JSON object that is not Strata's means another server took the port.
-          otherServer = health != null && typeof health === "object" && !Array.isArray(health);
+          otherServer = isPlain(health) &&
+            !(mayaShape && !fingerprintRead && health.service === undefined);
         }
       } catch { /* continue with the other backend signatures */ }
       // A transient health failure must not demote a known Strata to its
@@ -684,6 +878,7 @@ export class LlmProbe {
       if (this.backendType === "strata") {
         if (!otherServer) return;
         this.backendType = null;
+        this._strataStatusCapacity = null;
       }
     }
     // Skip the llama.cpp /slots probe once we've positively identified an
@@ -705,7 +900,10 @@ export class LlmProbe {
       this.backendType !== "freetoken" &&
       this.backendType !== "radiance" &&
       this.backendType !== "flare" &&
-      this.backendType !== "pico"
+      this.backendType !== "pico" &&
+      this.backendType !== "ignis" &&
+      this.backendType !== "infernix" &&
+      this.backendType !== "llama-swap"
     ) {
       const slotUrl = `${this.baseUrl}/slots`;
       try {
@@ -808,6 +1006,10 @@ export class LlmProbe {
       if (/tensorfold/i.test(ownedBy)) return "tensorfold";
       // ninfer reports owned_by: "ninfer" and serves ninfer_* Prometheus series on /metrics.
       if (/ninfer/i.test(ownedBy)) return "ninfer";
+      // ignis (gpillon/ignis) reports owned_by: "ignis" and serves ignis_* series on /ui/metrics.
+      if (/^ignis$/i.test(ownedBy)) return "ignis";
+      // infernix reports owned_by: "infernix" and serves its own infernix_* series on /metrics.
+      if (/^infernix$/i.test(ownedBy)) return "infernix";
       // FreeToken reports owned_by: "FreeToken".
       if (/freetoken/i.test(ownedBy)) return "freetoken";
       // Radiance (native RDNA engine) reports owned_by: "radiance" and serves vLLM-format /metrics.
@@ -1019,6 +1221,79 @@ export class LlmProbe {
     );
   }
 
+  /** True when Prometheus /metrics exposes infernix series (the infernix engine). */
+  static _metricsLookLikeInfernix(body) {
+    return /(?:^|\n)infernix_(?:generation_tokens_total|prompt_tokens_total|requests_running)(?:\{|\s)/m.test(
+      String(body || "")
+    );
+  }
+
+  // ─── llama-swap (mostlygeek/llama-swap) ──────────────────
+  /**
+   * llama-swap lists every configured model on /v1/models and loads one on demand. Its
+   * `/running` names the loaded model and the engine's own address; that engine is probed
+   * there by a probe of its own, so its reader (TensorFold, vLLM, …) fills the card. Nothing
+   * goes through llama-swap's proxy (`/upstream/<model>/…`), where every poll would reset the
+   * model's TTL and could start a model that is not loaded.
+   *
+   * llama-swap answering is enough for an available card: while nothing is loaded, a model is
+   * starting, or its engine is not reachable yet, the card names what llama-swap reports and
+   * marks the rates unmeasured. Only the first `/running` entry is shown.
+   */
+  async _probeLlamaSwap() {
+    const res = await this._fetch(`${this.baseUrl}/running`);
+    if (this._noteAuthStatus(res.status) === "auth") {
+      this._dropEngineProbe();
+      return this._getSnapshot();
+    }
+    if (!res.ok) throw new Error(`llama-swap /running answered ${res.status}`);
+    const body = await res.json();
+    const run = Array.isArray(body?.running) ? body.running[0] : null;
+    const model = typeof run?.model === "string" && run.model.trim() ? run.model.trim() : null;
+    if (!model) return this._llamaSwapNameOnly(null, null);
+    if (run.state !== "ready") return this._llamaSwapNameOnly(model, `llama-swap: ${model} is ${run.state || "not ready"}`);
+    const enginePort = llamaSwapEnginePort(run.proxy);
+    if (enginePort == null || enginePort === this.port) {
+      return this._llamaSwapNameOnly(model, "llama-swap: the engine is not on this unit's loopback");
+    }
+    if (this._nestedEngine) {
+      return this._llamaSwapNameOnly(model, "llama-swap: an engine behind another llama-swap is not followed");
+    }
+    if (this._engineProbe?.port !== enginePort) {
+      this._dropEngineProbe();
+      this._engineProbe = this._newEngineProbe(enginePort);
+    }
+    // SparkMonitor swaps in an edited spark object without rebuilding its probes.
+    this._engineProbe.spark = this.spark;
+    this._engineProbe.setPort(enginePort);
+    const snap = await this._engineProbe.probe();
+    if (!snap.available) {
+      return this._llamaSwapNameOnly(model, `llama-swap: the engine of ${model} (port ${enginePort}) is not answering`, false);
+    }
+    // llama-swap's id is the one clients request; the engine may serve under another name.
+    return { ...snap, port: this.port, modelId: model, posture: this._buildPosture() };
+  }
+
+  /**
+   * Snapshot from llama-swap alone. `unmeasured` names why there are no rates; null means
+   * nothing is loaded, which is a measured idle state.
+   * @param {string | null} model
+   * @param {string | null} unmeasured
+   * @param {boolean} [dropEngine=true] keep the engine probe while its tunnel comes up
+   */
+  _llamaSwapNameOnly(model, unmeasured, dropEngine = true) {
+    if (dropEngine) this._dropEngineProbe();
+    this.modelId = model;
+    this.models = model ? [model] : [];
+    if (unmeasured) this._markUnmeasured(unmeasured);
+    return this._getSnapshot();
+  }
+
+  _dropEngineProbe() {
+    this._engineProbe?.dispose();
+    this._engineProbe = null;
+  }
+
   // ─── OpenAI-compatible path (vLLM/sglang/ds4) ────────────
   async _probeOpenAICompatible() {
     const now = Date.now();
@@ -1031,6 +1306,7 @@ export class LlmProbe {
     let flareCard = false;
     let flareInfo = null;
     let servedModelId = null;
+    let decodeLanes = null;
     this.models = [];
     try {
       const modelsRes = await this._fetch(`${this.baseUrl}/v1/models`);
@@ -1057,6 +1333,8 @@ export class LlmProbe {
         this.contextLength =
           model?.max_model_len ?? model?.context_length ?? null;
         owned = model?.owned_by;
+        // ignis: concurrent decode lanes of the loaded model (its request slots).
+        decodeLanes = LlmProbe._positiveNumber(model?.decode_lanes);
         flareCard = LlmProbe._modelsLookLikeFlare(validModels);
         flareInfo = flareCard ? model.flare : null;
       }
@@ -1081,6 +1359,10 @@ export class LlmProbe {
         this.backendType = "pico";
       } else if (/ninfer/i.test(owned) && this.backendType !== "ds4") {
         this.backendType = "ninfer";
+      } else if (/^ignis$/i.test(owned) && this.backendType !== "ds4") {
+        this.backendType = "ignis";
+      } else if (/^infernix$/i.test(owned) && this.backendType !== "ds4") {
+        this.backendType = "infernix";
       } else if (/freetoken/i.test(owned) && this.backendType !== "ds4") {
         this.backendType = "freetoken";
       } else if (/radiance/i.test(owned) && this.backendType !== "ds4") {
@@ -1128,6 +1410,21 @@ export class LlmProbe {
     // per-pool KV-cache ratios and spec-decode draft/accepted counters per position.
     if (this.backendType === "ninfer") {
       await this._applyNinferMetrics(dtSec);
+      return this._getSnapshot();
+    }
+
+    // ignis: its Prometheus text is at /ui/metrics on the API port (the engine's own /metrics
+    // listener is a separate loopback port). The model card names the decode lanes.
+    if (this.backendType === "ignis") {
+      try {
+        const res = await this._fetch(`${this.baseUrl}/ui/metrics`);
+        if (res.ok) this._applyIgnisMetrics(await res.text(), dtSec);
+        else this._markUnmeasured(`metrics endpoint answered ${res.status}`);
+      } catch {
+        this._markUnmeasured("metrics request failed");
+      }
+      this.slotsTotal = decodeLanes != null ? Math.round(decodeLanes) : 0;
+      this.slotsActive = this.requestsRunning != null ? Math.round(this.requestsRunning) : 0;
       return this._getSnapshot();
     }
 
@@ -1273,6 +1570,7 @@ export class LlmProbe {
       this.backendType === "ds4" ||
       this.backendType === "q27" ||
       this.backendType === "splash" ||
+      this.backendType === "infernix" ||
       this.backendType === "sglang";
     if (wantsPrometheus) {
       try {
@@ -1297,6 +1595,12 @@ export class LlmProbe {
           ) {
             this.backendType = "splash";
             this._applySplashMetrics(txt, dtSec);
+          } else if (
+            this.backendType === "infernix" ||
+            LlmProbe._metricsLookLikeInfernix(txt)
+          ) {
+            this.backendType = "infernix";
+            this._applyInfernixMetrics(txt, dtSec);
           } else {
             // Only claim vLLM when the backend is still unclassified — a
             // positively-identified backend (LM Studio, tensorfold, …) must not
@@ -1316,7 +1620,7 @@ export class LlmProbe {
               }
             }
           }
-        } else if (this.backendType === "splash") {
+        } else if (this.backendType === "splash" || this.backendType === "infernix") {
           this._markUnmeasured(`metrics endpoint answered ${metricsRes.status}`);
         } else if (
           (this.backendType == null || this.backendType === "vllm") &&
@@ -1327,7 +1631,7 @@ export class LlmProbe {
           this.backendType = "vllm";
         }
       } catch {
-        if (this.backendType === "splash") {
+        if (this.backendType === "splash" || this.backendType === "infernix") {
           this._markUnmeasured("metrics request failed");
         } else if (
           (this.backendType == null || this.backendType === "vllm") &&
@@ -1342,19 +1646,47 @@ export class LlmProbe {
 
     if (this.backendType === "vllm") await this._refreshEngineVersion();
 
-    // Pico has no live counters. A sample belongs only to the poll that measured
-    // it; replaying it on later polls makes an idle engine look busy forever.
+    // Pico has no live counters of its own… unless the front end is a build that
+    // publishes them: pico-dgx-ds4 >= f36af01 serves `GET /metrics` with
+    // tensorfold:-prefixed counters (Picom-code/pico-dgx-ds4#12), which is the series
+    // set the TensorFold reader below already parses. An older dsfront answers 404
+    // and the branch below behaves exactly as before.
     if (this.backendType === "pico") {
+      // Clear first: a rate left by the previous poll's sample must not be mistaken
+      // for a counter-derived one, and a failed scrape must not keep a stale figure.
       this.generationTps = 0;
-      const liveTps = this._liveDecodeTps?.(this.port);
-      if (Number.isFinite(liveTps) && liveTps >= 0) {
-        this.generationTps = liveTps;
-        this.generationTpsSource = "dashboard-stream";
-        this.decodeActive = liveTps > 0;
+      this.generationTpsSource = null;
+      this.decodeActive = false;
+      this._tensorfoldScrapedCounters = false;
+      await this._applyTensorFoldMetrics(dtSec);
+      // Only this scrape counts: counters seen on an earlier poll say nothing about a failed one.
+      const hadCounters = this._tensorfoldScrapedCounters === true;
+      if (this.generationTps > 0) {
+        // Counter-diff window: real tokens, but it only advances when a request
+        // finishes (this engine publishes no in-flight generation counter), so the
+        // figure is honest and lumpy rather than a smooth live rate.
+        this.generationTpsSource = "window";
+        this.decodeActive = true;
+      } else if (hadCounters) {
+        // The engine publishes counters and produced nothing this window: a measured
+        // zero, not a missing figure. Labelling it "dashboard-stream" would claim a
+        // source that did not measure it.
+        this.generationTpsSource = "window";
+        this.decodeActive = false;
       } else {
-        await this._maybeStreamSample();
-        if (this._liveDecodeTps && this.generationTpsSource == null) {
+        // A sample belongs only to the poll that measured it; replaying it on later
+        // polls makes an idle engine look busy forever.
+        this.generationTps = 0;
+        const liveTps = this._liveDecodeTps?.(this.port);
+        if (Number.isFinite(liveTps) && liveTps >= 0) {
+          this.generationTps = liveTps;
           this.generationTpsSource = "dashboard-stream";
+          this.decodeActive = liveTps > 0;
+        } else {
+          await this._maybeStreamSample();
+          if (this._liveDecodeTps && this.generationTpsSource == null) {
+            this.generationTpsSource = "dashboard-stream";
+          }
         }
       }
     }
@@ -1927,6 +2259,230 @@ export class LlmProbe {
   }
 
   /**
+   * Apply ignis (gpillon/ignis) Prometheus text, served at /ui/metrics on the API port.
+   *
+   * Decode tok/s is the delta of `ignis_decoded_tokens_total`, which counts each token as it
+   * is emitted, so it moves during a long generation; `ignis_generated_tokens_total` only
+   * moves when a request completes and would read 0 until then. ignis publishes no prompt
+   * or prefill token counters, so prefill tok/s and the input side of the token ledger stay
+   * unreported rather than guessed. Samples up to IGNIS_MAX_SAMPLE_GAP_SEC apart are measured.
+   * @param {string} txt
+   * @param {number} dtSec
+   */
+  _applyIgnisMetrics(txt, dtSec) {
+    // A counter is a finite, non-negative number; a series that is absent or malformed is not 0.
+    const counter = (name) => {
+      const v = this._getPromMetric(txt, name);
+      return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+    };
+    const version = /^ignis_build_info\{[^}]*\bversion="([^"]+)"[^}]*\}/m.exec(String(txt || ""));
+    if (version) this.engineVersion = version[1].trim() || this.engineVersion;
+
+    const decoded = counter("ignis_decoded_tokens_total");
+    if (decoded == null) {
+      this._markUnmeasured("metrics had no ignis token counters");
+      return;
+    }
+    const before = this._ignisBase;
+    let why = null;
+    if (this._seedNext) why = "re-seeding counters after an interruption";
+    else if (!before) why = "no earlier sample to measure against";
+    else if (!(dtSec > 0 && dtSec < IGNIS_MAX_SAMPLE_GAP_SEC)) why = "no earlier sample within 30 s to measure against";
+    else if (decoded < before.out) why = "engine counters restarted";
+    this._seedNext = false;
+    this._ignisBase = { out: decoded };
+    if (why) {
+      // No rate on this poll, and it says so; the next one measures against these counters.
+      this._markUnmeasured(why, { reseed: false });
+    } else {
+      this.measurementValid = true;
+      this.measurementError = null;
+      this.generationTps = Math.round(((decoded - before.out) / dtSec) * 100) / 100;
+    }
+    this.totalOutputTokens = decoded;
+
+    // Scheduler gauges are labelled by state.
+    const running = this._getPromMetricLabeled(txt, "ignis_scheduler_requests", "state", "running");
+    const waiting = this._getPromMetricLabeled(txt, "ignis_scheduler_requests", "state", "waiting");
+    this.requestsRunning = running == null ? null : Math.round(running);
+    this.requestsWaiting = waiting == null ? null : Math.round(waiting);
+
+    // KV pool: pages reserved by running requests and retained (cached) conversations.
+    const poolPages = counter("ignis_kv_pool_pages");
+    const usedPages = counter("ignis_kv_pool_used_pages");
+    const pageBytes = counter("ignis_kv_page_bytes");
+    this.kvCacheUsage = poolPages && usedPages != null ? Math.min(1, Math.max(0, usedPages / poolPages)) : null;
+    this.kvCacheMemoryBytes = poolPages && pageBytes ? Math.round(poolPages * pageBytes) : null;
+    const weightBytes = this._getPromMetricLabeled(txt, "ignis_vram_reserved_bytes", "line", "weights");
+    this.weightsGb = weightBytes ? Math.round((weightBytes / 1e9) * 100) / 100 : null;
+
+    const drafted = counter("ignis_speculative_drafted_tokens_total");
+    const accepted = counter("ignis_speculative_accepted_tokens_total");
+    this.mtpAcceptanceRate =
+      drafted && accepted != null ? Math.round((accepted / drafted) * 10000) / 10000 : null;
+
+    const ttftHist = this._parseHistogram(txt, "ignis_request_ttft_seconds", "ignis_request_ttft_seconds_count");
+    const ttftP95 = this._histogramQuantile(ttftHist.buckets, ttftHist.total, 0.95);
+    this.ttftP95Seconds = ttftP95 == null ? null : Math.round(ttftP95 * 1000) / 1000;
+    const e2eHist = this._parseHistogram(txt, "ignis_request_duration_seconds", "ignis_request_duration_seconds_count");
+    const e2eP95 = this._histogramQuantile(e2eHist.buckets, e2eHist.total, 0.95);
+    this.e2eP95Seconds = e2eP95 == null ? null : Math.round(e2eP95 * 1000) / 1000;
+  }
+
+  // ─── infernix (the infernix engine) ────────────────────────────
+  /**
+   * Apply infernix's Prometheus /metrics text. infernix answers owned_by
+   * "infernix" on /v1/models and publishes its own infernix_* series: committed
+   * token totals, scheduler gauges, KV pages, native-MTP acceptance and TTFT /
+   * request-duration histograms. A series that is absent stays unreported, never 0.
+   * @param {string} txt
+   * @param {number} dtSec
+   */
+  _applyInfernixMetrics(txt, dtSec) {
+    // A counter is a finite, non-negative number; a series that is absent or malformed is not 0.
+    const counter = (name) => {
+      const v = this._getPromMetric(txt, name);
+      return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+    };
+
+    // Scheduler gauges are plain series; the lane ceiling is the engine's own
+    // max-concurrency gauge, so the Requests tile reads "N run" against it.
+    // They are read even when the token counters are missing: a partial scrape
+    // still says how busy the scheduler is.
+    const running = counter("infernix_requests_running");
+    this.requestsRunning = running;
+    if (running != null) this.slotsActive = Math.round(running);
+    const lanes = counter("infernix_max_concurrency");
+    if (lanes != null) this.slotsTotal = Math.round(lanes);
+    if (Number.isFinite(running) && running > 0) {
+      if (this._runningSince == null) this._runningSince = Date.now();
+    } else {
+      this._runningSince = null;
+    }
+    this.inFlightSeconds =
+      this._runningSince == null
+        ? null
+        : Math.round((Date.now() - this._runningSince) / 100) / 10;
+
+    const prompt = counter("infernix_prompt_tokens_total");
+    const generated = counter("infernix_generation_tokens_total");
+    if (prompt == null || generated == null) {
+      this._markUnmeasured("metrics had no infernix token counters");
+      return;
+    }
+
+    if (prompt != null && generated != null) {
+      // Cumulative totals become a rate only once a previous poll has seeded them (#326).
+      // A poll the metrics endpoint could not be reached for sets `_seedNext` (as the
+      // Locals, Splash and ignis readers do): this sample may only re-seed every
+      // baseline, it must not report the unreachable window as one interval's work.
+      const reseed = this._seedNext === true;
+      this._seedNext = false;
+      if (reseed) {
+        this.lastPrefillKinds = null;
+        this.lastComputedPrefill = null;
+        this.lastTtftSum = null;
+        this.lastTtftCount = null;
+      }
+      const seeded = this._seedTokenCounts();
+      const deltaOut = generated - this.lastTokenCounts.output;
+      this.lastTokenCounts.input = prompt;
+      this.lastTokenCounts.output = generated;
+      this.totalOutputTokens = generated;
+      this.totalPromptTokens = prompt;
+      // infernix counts the prefill it actually computed apart from the input
+      // supplied by exact checkpoints: that pair is the honest cached / computed
+      // split, and their ratio is the prefix-cache hit share of the prompt.
+      const cached = counter("infernix_prompt_tokens_cached_total");
+      const computed = counter("infernix_prefill_tokens_total");
+      if (cached != null) this.totalCachedTokens = cached;
+      if (cached != null && computed != null) {
+        this._setPrefillSplitRates(cached, computed, dtSec);
+      } else {
+        this.cachedPrefillTps = null;
+        this.uncachedPrefillTps = null;
+        this.lastPrefillKinds = null;
+      }
+      if (seeded && !reseed && dtSec > 0 && dtSec < 10) {
+        this.generationTps = Math.max(0, Math.round((deltaOut / dtSec) * 100) / 100);
+        // The computed-prefill counter advances only for prefill that ran; over the
+        // poll window that is the prefill rate, checkpoint hits excluded by name.
+        if (computed != null && this.lastComputedPrefill != null) {
+          const dComputed = Math.max(0, computed - this.lastComputedPrefill);
+          this._setPrefillTps(dComputed / dtSec, dComputed > 0);
+        } else {
+          this._setPrefillTps(0, false);
+        }
+      } else {
+        // Seeding or re-seeding: a measured idle, not an unknown rate.
+        this.generationTps = 0;
+        this._setPrefillTps(0, false);
+      }
+      this.lastComputedPrefill = computed;
+      // Live mean TTFT over the last poll window from the histogram's sum/count deltas.
+      const ttftSum = counter("infernix_time_to_first_token_seconds_sum");
+      const ttftCount = counter("infernix_time_to_first_token_seconds_count");
+      if (ttftCount != null) {
+        const deltaSum =
+          ttftSum != null && this.lastTtftSum != null ? ttftSum - this.lastTtftSum : null;
+        const deltaCount =
+          this.lastTtftCount != null ? ttftCount - this.lastTtftCount : null;
+        this.ttftSeconds =
+          deltaSum != null && deltaCount != null && deltaCount > 0 && deltaSum >= 0
+            ? Math.round((deltaSum / deltaCount) * 1000) / 1000
+            : null;
+        this.lastTtftCount = ttftCount;
+      } else {
+        this.ttftSeconds = null;
+      }
+      if (ttftSum != null) this.lastTtftSum = ttftSum;
+      // An admitted request that has not emitted its first token yet is in prefill;
+      // the card shows "prefilling" instead of a zero rate.
+      this.prefillActive =
+        Number.isFinite(running) && running > 0 && deltaOut <= 0;
+    }
+
+    this.requestsWaiting = counter("infernix_requests_waiting");
+
+    // KV occupancy is page-granular: used / capacity pages, and infernix publishes
+    // no page size, so the byte pool stays unreported rather than guessed.
+    const kvUsed = counter("infernix_device_kv_used_pages");
+    const kvCapacity = counter("infernix_device_kv_capacity_pages");
+    this.kvCacheUsage =
+      kvUsed != null && kvCapacity != null && kvCapacity > 0
+        ? Math.min(1, Math.max(0, kvUsed / kvCapacity))
+        : null;
+    this._clearKvPool();
+
+    this.preemptionsTotal = counter("infernix_preemptions_total");
+
+    // Native speculative (MTP) acceptance over the engine lifetime.
+    const drafted = counter("infernix_spec_decode_draft_tokens_total");
+    const accepted = counter("infernix_spec_decode_accepted_tokens_total");
+    this.mtpAcceptanceRate =
+      drafted != null && accepted != null && drafted > 0
+        ? Math.round((accepted / drafted) * 10000) / 10000
+        : null;
+
+    const ttftHist = this._parseHistogram(
+      txt,
+      "infernix_time_to_first_token_seconds",
+      "infernix_time_to_first_token_seconds_count"
+    );
+    const ttftP95 = this._histogramQuantile(ttftHist.buckets, ttftHist.total, 0.95);
+    this.ttftP95Seconds = ttftP95 == null ? null : Math.round(ttftP95 * 1000) / 1000;
+    const e2eHist = this._parseHistogram(
+      txt,
+      "infernix_request_duration_seconds",
+      "infernix_request_duration_seconds_count"
+    );
+    const e2eP95 = this._histogramQuantile(e2eHist.buckets, e2eHist.total, 0.95);
+    this.e2eP95Seconds = e2eP95 == null ? null : Math.round(e2eP95 * 1000) / 1000;
+    // infernix publishes no per-token latency series: ITL stays unreported, not 0.
+    this.itlP95Seconds = null;
+  }
+
+  /**
    * Apply EXL3 tools/serve_openai.py GET /health.
    * Live tok/s from cumulative counter diffs so idle → 0.
    * @param {Record<string, unknown>} data
@@ -1987,6 +2543,7 @@ export class LlmProbe {
     this.generationTps = 0;
     this.prefillTps = 0;
     this.kvCacheUsage = null;
+    this.kvCacheUsageBasis = null;
     this.kvCacheTokens = null;
     this.kvCacheTokensAvailable = null;
     this.kvCacheMemoryBytes = null;
@@ -2058,12 +2615,16 @@ export class LlmProbe {
       if (Number.isFinite(page) && page > 0) {
         this.kvCacheTokens = Math.round(total * page);
         this.kvCacheTokensAvailable = Math.max(0, Math.round((total - used) * page));
+        // The page gauge is the used fraction of this pool.
+        this.kvCacheUsageBasis = "pool";
       } else {
         this.kvCacheTokens = null;
         this.kvCacheTokensAvailable = null;
+        this.kvCacheUsageBasis = null;
       }
     } else {
       this.kvCacheUsage = null;
+      this.kvCacheUsageBasis = null;
       this.kvCacheTokens = null;
       this.kvCacheTokensAvailable = null;
     }
@@ -2109,7 +2670,7 @@ export class LlmProbe {
     const decoding = slots.filter((s) => s?.state === "decoding");
     const occupied = reading.length + decoding.length;
     const capacity = nonnegative(live.parallel);
-    this.slotsTotal = capacity > 0 ? capacity : slots.length || 1;
+    this.slotsTotal = capacity > 0 ? capacity : (Math.max(slots.length, this._strataStatusCapacity || 0) || 1);
     this.slotsActive = slots.length > 0 ? occupied : (live.state === "reading" || live.state === "generating" ? 1 : 0);
     this.requestsRunning = nonnegative(live.running) ?? this.slotsActive;
     // FIFO queued, engine waiting and admitting are different/overlapping
@@ -2290,7 +2851,13 @@ export class LlmProbe {
     };
     const decode = rate(live.decode_tokens_per_second);
     const prefill = rate(live.prefill_tokens_per_second);
-    if (decode != null) this.generationTps = decode;
+    if (decode != null) {
+      this.generationTps = decode;
+      // The live rate is the /health decode state; the counter scrape below
+      // must preserve it when the engine reports one.
+      this.decodeActive = decode > 0;
+      if (decode > 0) this.prefillActive = false;
+    }
     if (prefill != null) this.prefillTps = prefill;
     if (prefill > 0) this.prefillTpsSource = "live";
     const waiting = live.waiting == null ? NaN : Number(live.waiting);
@@ -2299,6 +2866,14 @@ export class LlmProbe {
     if (Number.isFinite(conns) && conns >= 0 && this.requestsRunning == null) {
       this.requestsRunning = Math.round(conns);
       this.slotsActive = Math.round(conns);
+    }
+    // A build that publishes `live` and no `streams` block (this engine) leaves prefillActive to
+    // the streams field, so a long prompt pass reads as "not measured live" for minutes while the
+    // GPU is pegged. An open connection that is decoding nothing is a prompt pass; the vLLM path
+    // already marks prefill the same way (running > 0 and no new output). An idle but still-open
+    // connection reads the same way: it shows as a prompt pass until the connection closes.
+    if (data.streams == null && Number.isFinite(conns) && conns > 0 && decode === 0) {
+      this.prefillActive = true;
     }
   }
 
@@ -2468,6 +3043,7 @@ export class LlmProbe {
    */
   _cacheRestarted() {
     this.totalCachedTokens = null;
+    this.totalCachedTokensSource = null;
     this.prefixCacheHitRate = null;
     this._tensorfoldSeeded = false;
     this._tensorfoldPrevCached = null;
@@ -2624,12 +3200,136 @@ export class LlmProbe {
     };
   }
 
+  /** Parse TensorFold's per-part KV rows, per-rank disk tiers, pair health and transfers. */
+  _applyTensorFoldCluster(txt) {
+    const gauge = (name) => this._getPromMetric(txt, `tensorfold:${name}`);
+    const labeled = (name, key) => this._getPromLabeledSeries(txt, `tensorfold:${name}`, key);
+
+    const parts = gauge("kv_shard_parts");
+    const partRows = gauge("kv_shard_part_rows");
+    const ranksReported = gauge("kv_shard_ranks");
+
+    const partSeries = {
+      freeRows: labeled("kv_shard_part_free", "part"),
+      liveRows: labeled("kv_shard_part_live_rows", "part"),
+      keptRows: labeled("kv_shard_part_kept_rows", "part"),
+      twinRows: labeled("kv_shard_part_twin_rows", "part"),
+      holdRows: labeled("kv_shard_part_hold_rows", "part"),
+      liveStreams: labeled("kv_shard_part_live", "part"),
+    };
+    const partIds = new Set();
+    for (const map of Object.values(partSeries)) for (const id of map.keys()) partIds.add(id);
+    const partStats = [...partIds]
+      .sort((a, b) => Number(a) - Number(b) || a.localeCompare(b))
+      .map((id) => ({
+        id,
+        freeRows: partSeries.freeRows.get(id) ?? null,
+        liveRows: partSeries.liveRows.get(id) ?? null,
+        keptRows: partSeries.keptRows.get(id) ?? null,
+        twinRows: partSeries.twinRows.get(id) ?? null,
+        holdRows: partSeries.holdRows.get(id) ?? null,
+        liveStreams: partSeries.liveStreams.get(id) ?? null,
+      }));
+
+    const rankSeries = {
+      spillPoints: labeled("spill_points", "rank"),
+      spillBlocks: labeled("spill_blocks", "rank"),
+      storedBytes: labeled("spill_stored_bytes", "rank"),
+      capacityBytes: labeled("spill_cap_bytes", "rank"),
+      diskFreeBytes: labeled("spill_disk_free_bytes", "rank"),
+      stagingBytes: labeled("spill_staging_bytes", "rank"),
+      stagingPeakBytes: labeled("spill_staging_peak", "rank"),
+      writesQueued: labeled("spill_writes_queued", "rank"),
+      writesCommitted: labeled("spill_writes_committed", "rank"),
+      writesFailed: labeled("spill_writes_failed", "rank"),
+      writesPending: labeled("spill_writes_pending", "rank"),
+      readBytes: labeled("spill_read_bytes", "rank"),
+      readFailed: labeled("spill_read_failed", "rank"),
+      dedupBlocks: labeled("spill_dedup_blocks", "rank"),
+      dedupBytes: labeled("spill_dedup_bytes", "rank"),
+      compatibleMisses: labeled("spill_compatible_misses", "rank"),
+      crcErrors: labeled("spill_crc_errors", "rank"),
+      sizeErrors: labeled("spill_size_errors", "rank"),
+      evictedTurns: labeled("spill_evicted_turns", "rank"),
+      evictedForks: labeled("spill_evicted_forks", "rank"),
+      promptFetches: labeled("kv_shard_rank_prompt_fetches", "rank"),
+      promptRows: labeled("kv_shard_rank_prompt_rows", "rank"),
+      promptBytes: labeled("kv_shard_rank_prompt_bytes", "rank"),
+      promptSyncs: labeled("kv_shard_rank_prompt_syncs", "rank"),
+      fetchRounds: labeled("kv_shard_rank_fetch_rounds", "rank"),
+      ownerRounds: labeled("kv_shard_rank_owner_rounds", "rank"),
+      copies: labeled("kv_shard_rank_copies", "rank"),
+      copyBytes: labeled("kv_shard_rank_copy_bytes", "rank"),
+      plans: labeled("kv_shard_rank_plans", "rank"),
+      checks: labeled("kv_shard_rank_checks", "rank"),
+      transfersFailed: labeled("kv_shard_rank_transfers_failed", "rank"),
+    };
+    const rankIds = new Set();
+    for (const map of Object.values(rankSeries)) for (const id of map.keys()) rankIds.add(id);
+    const ranks = [...rankIds]
+      .sort((a, b) => Number(a) - Number(b) || a.localeCompare(b))
+      .map((id) => {
+        const row = { id };
+        for (const [field, map] of Object.entries(rankSeries)) row[field] = map.get(id) ?? null;
+        return row;
+      });
+
+    const stalledRaw = gauge("pair_stalled");
+    const brokenRaw = gauge("pair_broken");
+    const pair = {
+      failed: gauge("pair_failed"),
+      busyMs: gauge("pair_busy_ms"),
+      stallMs: gauge("pair_stall_ms"),
+      stalled: stalledRaw === 1 ? true : stalledRaw === 0 ? false : null,
+      broken: brokenRaw === 1 ? true : brokenRaw === 0 ? false : null,
+    };
+
+    const transfer = {
+      carries: gauge("kv_shard_carries"),
+      carryRescued: gauge("kv_shard_carry_rescued"),
+      carryPressure: gauge("kv_shard_carry_pressure"),
+      carryOthers: gauge("kv_shard_carry_others"),
+      carryPaused: gauge("kv_shard_carry_paused"),
+      moves: gauge("kv_shard_moves"),
+      movedTokens: gauge("kv_shard_moved_tokens"),
+      movedBytes: gauge("kv_shard_moved_bytes"),
+      copies: gauge("kv_shard_copies"),
+      copyBytes: gauge("kv_shard_copy_bytes"),
+      promptFetches: gauge("kv_shard_prompt_fetches"),
+      promptRows: gauge("kv_shard_prompt_rows"),
+      promptBytes: gauge("kv_shard_prompt_bytes"),
+      promptSyncs: gauge("kv_shard_prompt_syncs"),
+      fetchRounds: gauge("kv_shard_fetch_rounds"),
+      ownerRounds: gauge("kv_shard_owner_rounds"),
+      transfersFailed: gauge("kv_shard_transfers_failed"),
+      refusedNoTarget: gauge("kv_shard_refused_no_target"),
+      noPart: gauge("kv_shard_no_part"),
+      staled: gauge("kv_shard_staled"),
+    };
+
+    if (parts == null && partStats.length === 0 && ranks.length === 0) {
+      this.cluster = null;
+      return;
+    }
+    this.cluster = { parts, partRows, ranksReported, pair, partStats, ranks, transfer };
+  }
+
   async _applyTensorFoldMetrics(dtSec, queueOnly = false, preserveLiveDecode = false) {
     // A full scrape is the only source of the live position gauges. Clear them
     // first so a failed, counterless or queue-only scrape reports unknown
     // instead of a position measured by an earlier poll.
+    this.kvPoolUsage = null;
     this.prefillProgressTokens = null;
     this.generationProgressTokens = null;
+    // Live free pool tokens come only from a full /metrics scrape; clear them
+    // before returning early on a failed or non-TensorFold response while leaving
+    // queue-only scrapes alone.
+    if (!queueOnly) this.kvCacheTokensAvailable = null;
+    // A failed scrape must not keep stale pair or per-rank readings.
+    this.cluster = null;
+    // Clear first: a scrape that answers without a counter (including a
+    // queue-only poll) reports unknown, not the previous poll's value.
+    this._clearCumulativeCounters();
     let txt;
     try {
       const res = await this._fetch(`${this.baseUrl}/metrics`);
@@ -2639,6 +3339,7 @@ export class LlmProbe {
       return;
     }
     if (typeof txt !== "string" || !txt.includes("tensorfold:")) return;
+    this._applyTensorFoldCluster(txt);
     const m = (name) => this._getPromMetric(txt, `tensorfold:${name}`);
     const gen = queueOnly ? null : m("generation_tokens_total");
     const prompt = queueOnly ? null : m("prompt_tokens_total");
@@ -2682,6 +3383,7 @@ export class LlmProbe {
       // tokens of an in-flight request. The rate fallback below keeps `produced`.
       this.generationProgressTokens =
         Number.isFinite(inFlight) && inFlight >= 0 ? produced : null;
+      this._tensorfoldScrapedCounters = true;
       const prev = this._tensorfoldPromProduced;
       this._tensorfoldPromProduced = produced;
       if (!preserveLiveDecode && prev != null && Number.isFinite(dtSec) && dtSec > 0) {
@@ -2701,6 +3403,10 @@ export class LlmProbe {
     let waiting = m("requests_waiting");
     if (!Number.isFinite(waiting) || waiting < 0) waiting = m("num_requests_waiting");
     if (Number.isFinite(waiting) && waiting >= 0) this.requestsWaiting = Math.round(waiting);
+    // Inkling and other /health-bare TensorFold builds expose capacity as
+    // `tensorfold:lanes` on /metrics, not as streams.max / max_batch_size on /health.
+    const lanes = m("lanes");
+    if (Number.isFinite(lanes) && lanes > 0) this.slotsTotal = Math.round(lanes);
 
     if (!queueOnly) {
       // TensorFold exposes Prometheus histograms under the same names as its
@@ -2730,11 +3436,22 @@ export class LlmProbe {
       };
       const ttft = hist95("time_to_first_token_seconds");
       const latency = hist95("request_latency_seconds");
+      const prefillHist = hist95("request_prefill_seconds");
+      const decodeHist = hist95("request_decode_seconds");
       this.ttftP95Seconds = ttft.value;
       this.e2eP95Seconds = latency.value;
       this.itlP95Seconds = hist95("request_time_per_output_token_seconds").value;
+      this.prefillP95Seconds = prefillHist.value;
+      this.decodeP95Seconds = decodeHist.value;
       this.cacheHistograms =
-        ttft.cumulative && latency.cumulative ? { ttft: ttft.cumulative, latency: latency.cumulative } : null;
+        ttft.cumulative && latency.cumulative
+          ? {
+              ttft: ttft.cumulative,
+              latency: latency.cumulative,
+              ...(prefillHist.cumulative ? { prefill: prefillHist.cumulative } : {}),
+              ...(decodeHist.cumulative ? { decode: decodeHist.cumulative } : {}),
+            }
+          : null;
 
       const mean = (metric) => {
         const sum = this._getPromMetric(txt, `tensorfold:${metric}_sum`);
@@ -2743,9 +3460,39 @@ export class LlmProbe {
         return Math.round((sum / count) * 1000) / 1000;
       };
       this.ttftSeconds = mean("time_to_first_token_seconds");
+      this.requestLatencySeconds = mean("request_latency_seconds");
+
+      const pair = (primary, alias) => {
+        const sum = m(`${primary}_sum`) ?? m(`${alias}_sum`);
+        const count = m(`${primary}_count`) ?? m(`${alias}_count`);
+        return {
+          sum: Number.isFinite(sum) && sum >= 0 ? sum : null,
+          count: Number.isFinite(count) && count >= 0 ? count : null,
+        };
+      };
+      const prefillPair = pair("request_prefill_seconds", "request_prefill_time_seconds");
+      this.prefillSecondsTotal = prefillPair.sum;
+      this.prefillCountTotal = prefillPair.count;
+      const decodePair = pair("request_decode_seconds", "request_decode_time_seconds");
+      this.decodeSecondsTotal = decodePair.sum;
+      this.decodeCountTotal = decodePair.count;
+      const ttftPair = pair("time_to_first_token_seconds", "time_to_first_token_seconds");
+      this.ttftSecondsTotal = ttftPair.sum;
+      this.ttftCountTotal = ttftPair.count;
+      const latencyPair = pair("request_latency_seconds", "e2e_request_latency_seconds");
+      this.latencySecondsTotal = latencyPair.sum;
+      this.latencyCountTotal = latencyPair.count;
+      const tpotPair = pair("request_time_per_output_token_seconds", "request_time_per_output_token_seconds");
+      this.tpotSecondsTotal = tpotPair.sum;
+      this.tpotCountTotal = tpotPair.count;
+
+      const decodeRounds = m("decode_rounds_total");
+      if (Number.isFinite(decodeRounds) && decodeRounds >= 0) this.decodeRoundsTotal = decodeRounds;
 
       const queries = m("prefix_cache_queries_total");
       const hits = m("prefix_cache_hits_total");
+      if (Number.isFinite(queries) && queries >= 0) this.prefixCacheQueriesTotal = queries;
+      if (Number.isFinite(hits) && hits >= 0) this.prefixCacheHitsTotal = hits;
       this.prefixCacheHitRate =
         Number.isFinite(queries) && queries > 0 && Number.isFinite(hits)
           ? Math.max(0, Math.min(1, hits / queries))
@@ -2754,15 +3501,58 @@ export class LlmProbe {
       const preemptions = m("preemptions_total");
       this.preemptionsTotal =
         Number.isFinite(preemptions) && preemptions >= 0 ? Math.round(preemptions) : null;
+
+      const draftedTotal = m("mtp_drafted_total");
+      const acceptedTotal = m("mtp_accepted_total");
+      if (Number.isFinite(draftedTotal) && draftedTotal >= 0) this.mtpDraftedTotal = draftedTotal;
+      if (Number.isFinite(acceptedTotal) && acceptedTotal >= 0) this.mtpAcceptedTotal = acceptedTotal;
+
+      const deviceMemory = m("device_memory_bytes");
+      const devicePeak = m("device_memory_peak_bytes");
+      if (Number.isFinite(deviceMemory) && deviceMemory >= 0) this.deviceMemoryBytes = deviceMemory;
+      if (Number.isFinite(devicePeak) && devicePeak >= 0) this.deviceMemoryPeakBytes = devicePeak;
+
+      const disconnections = m("client_disconnections_total");
+      if (Number.isFinite(disconnections) && disconnections >= 0) this.clientDisconnectionsTotal = disconnections;
     }
 
-    // A multi-pool engine exports one 0–1 ratio per pool/stream. `m()` sums every
-    // matching series, so six half-empty pools would clamp at 1 and read as "full"
+    // A multi-pool engine exports one 0–1 ratio per stream. `m()` sums every
+    // matching series, so six half-empty streams would clamp at 1 and read as "full"
     // while every lane is mostly empty (#330). The worst lane is the number that
     // forecasts queueing/preemption pressure; on a single-series engine max is that
-    // same value. Per-pool detail would need a separate field.
+    // same value. Keep live per-stream detail separate from the headline.
     const kv = queueOnly ? null : this._getPromMetricMax(txt, "tensorfold:kv_cache_usage_ratio");
-    if (Number.isFinite(kv) && kv >= 0) this.kvCacheUsage = Math.min(1, kv);
+    if (Number.isFinite(kv) && kv >= 0) {
+      this.kvCacheUsage = Math.min(1, kv);
+      this.kvPoolUsage = this._getTensorFoldKvPools(txt);
+    }
+    // Absolute pool accounting from the engine's own shard math (#348): the pool
+    // holds `kv_shard_parts` ownership parts of `kv_shard_part_rows` positions
+    // each, and `kv_shard_part_free` sums the rows of each part nothing holds —
+    // the pool's free positions (one row is one token position: three live
+    // requests each reserved a multiple of 2048 rows of prompt + max tokens).
+    // It is read on its own and never derived from the ratio above, which is one
+    // stream's cache over its own context window, not a share of this pool: a
+    // stream 2.3% into a 1M window read 0.023 while kept prompt states held a
+    // third of the rows. A build without the series keeps the token counts null,
+    // as before; a queue-only scrape leaves whatever the last full scrape read.
+    // `Max` reads the two config gauges because a per-part export would repeat
+    // the same values, and their sum would multiply the capacity.
+    if (!queueOnly) {
+      const parts = this._getPromMetricMax(txt, "tensorfold:kv_shard_parts");
+      const partRows = this._getPromMetricMax(txt, "tensorfold:kv_shard_part_rows");
+      const capacity =
+        Number.isFinite(parts) && parts >= 1 && Number.isFinite(partRows) && partRows >= 1
+          ? Math.round(parts) * Math.round(partRows)
+          : null;
+      const freeRows = this._getPromMetric(txt, "tensorfold:kv_shard_part_free");
+      this.kvCacheTokens = capacity;
+      this.kvCacheUsageBasis = capacity != null ? "stream" : null;
+      this.kvCacheTokensAvailable =
+        capacity != null && Number.isFinite(freeRows) && freeRows >= 0
+          ? Math.min(capacity, Math.round(freeRows))
+          : null;
+    }
     const drafted = queueOnly ? null : m("mtp_drafted_total");
     const accepted = queueOnly ? null : m("mtp_accepted_total");
     if (Number.isFinite(drafted) && drafted > 0 && Number.isFinite(accepted)) {
@@ -2922,12 +3712,18 @@ export class LlmProbe {
           }
         }
       }
-      // The only live prefill signal this build has: a request is open and no
-      // decode has been produced yet. (Queue-only waits keep running at 0.)
+      // Without a /health live decode rate, this poll's counters are the only
+      // decode signal: a request is open and tokens are moving. When /health
+      // published a live rate, preserve its decode/prefill state instead.
       const openReq = Number.isFinite(this.requestsRunning) && this.requestsRunning > 0;
       const genRunning = m("generation_tokens_running");
-      if (openReq && Number.isFinite(genRunning)) {
-        this.prefillActive = genRunning === 0;
+      if (openReq && !preserveLiveDecode) {
+        const decoding = Number.isFinite(this.generationTps) && this.generationTps > 0;
+        this.decodeActive = decoding;
+        // A lane with no generated tokens, or a live prompt position, means prefill.
+        this.prefillActive =
+          (Number.isFinite(genRunning) && genRunning === 0) ||
+          this.prefillProgressTokens != null;
       }
     }
   }
@@ -3013,6 +3809,9 @@ export class LlmProbe {
   }
 
   _applyVllmMetrics(txt, dtSec) {
+    // Optional counters are absent on some builds: clear first so a missing
+    // series is unknown this poll, not the previous poll's value.
+    this._clearCumulativeCounters();
     const promptTokens = this._getVllmMetric(txt, "prompt_tokens_total");
     const genTokens = this._getVllmMetric(txt, "generation_tokens_total");
     const running = this._getVllmMetric(txt, "num_requests_running");
@@ -3144,6 +3943,7 @@ export class LlmProbe {
       // the card shows "prefilling" instead of a zero rate.
       this.prefillActive =
         Number.isFinite(running) && running > 0 && deltaOut <= 0 && !completedPrefill;
+      this.decodeActive = Number.isFinite(running) && running > 0 && !this.prefillActive;
       // Live mean TTFT over the last poll window from histogram sum/count deltas.
       // Computed BEFORE lastTtftSum is advanced so the delta is real, not 0.
       const ttftCount = this._getVllmMetric(txt, "time_to_first_token_seconds_count");
@@ -3207,6 +4007,24 @@ export class LlmProbe {
       prefixHits != null && prefixQueries != null && prefixQueries > 0
         ? Math.round((prefixHits / prefixQueries) * 10000) / 10000
         : null;
+    if (prefixHits != null && prefixHits >= 0) this.prefixCacheHitsTotal = prefixHits;
+    if (prefixQueries != null && prefixQueries >= 0) this.prefixCacheQueriesTotal = prefixQueries;
+
+    // Optional histogram sums/counts; absent fields stay null.
+    const cumulative = (field, name) => {
+      const value = this._getVllmMetric(txt, name);
+      if (value != null && Number.isFinite(value) && value >= 0) this[field] = value;
+    };
+    cumulative("ttftSecondsTotal", "time_to_first_token_seconds_sum");
+    cumulative("ttftCountTotal", "time_to_first_token_seconds_count");
+    cumulative("latencySecondsTotal", "e2e_request_latency_seconds_sum");
+    cumulative("latencyCountTotal", "e2e_request_latency_seconds_count");
+    cumulative("prefillSecondsTotal", "request_prefill_time_seconds_sum");
+    cumulative("prefillCountTotal", "request_prefill_time_seconds_count");
+    cumulative("decodeSecondsTotal", "request_decode_time_seconds_sum");
+    cumulative("decodeCountTotal", "request_decode_time_seconds_count");
+    cumulative("tpotSecondsTotal", "request_time_per_output_token_seconds_sum");
+    cumulative("tpotCountTotal", "request_time_per_output_token_seconds_count");
 
     const mtpAccepted = this._getVllmMetric(txt, "spec_decode_num_accepted_tokens_total");
     const mtpDrafted = this._getVllmMetric(txt, "spec_decode_num_draft_tokens_total");
@@ -3214,6 +4032,8 @@ export class LlmProbe {
       mtpAccepted != null && mtpDrafted != null && mtpDrafted > 0
         ? Math.round((mtpAccepted / mtpDrafted) * 10000) / 10000
         : null;
+    if (mtpAccepted != null && mtpAccepted >= 0) this.mtpAcceptedTotal = mtpAccepted;
+    if (mtpDrafted != null && mtpDrafted >= 0) this.mtpDraftedTotal = mtpDrafted;
   }
 
   /**
@@ -3274,7 +4094,10 @@ export class LlmProbe {
         this.lastTokenCounts.output = output;
         this.totalOutputTokens = output;
         this.totalPromptTokens = input;
-        if (sgCached != null) this.totalCachedTokens = sgCached;
+        if (sgCached != null) {
+          this.totalCachedTokens = sgCached;
+          this.totalCachedTokensSource = "sglang:server-info";
+        }
         this._sglangTotalsPolled = true;
         this._sglangTokenSource = "server_info";
         if (seeded && dtSec > 0 && dtSec < 10) {
@@ -3604,9 +4427,9 @@ export class LlmProbe {
     this._sglangTokenSource = "prometheus";
     this.totalOutputTokens = gen;
     this.totalPromptTokens = prompt ?? null;
-    // Cached share from the same exposition (device layer preferred).
-    const cachedNow = this._sglangCachedTokens(txt);
-    if (cachedNow != null) this.totalCachedTokens = cachedNow;
+    // Lifetime cached share for the token ledger: the per-request counter (see
+    // _sglangRequestCachedTokens), not the scheduler's per-chunk prefill_cache.
+    this._setSglangCachedTotal(txt, this._sglangCachedTokens(txt));
 
     // The tile reads cache-served + computed; the split rows below show the
     // two parts. Poll-window rates, not latches: a window that prefilled
@@ -3627,15 +4450,50 @@ export class LlmProbe {
 
   /**
    * Cache split only — does not touch generation/prefill lastTokenCounts.
-   * Prefers cache_source="device" so HiCache L1/L2/L3 labels are not summed.
+   * Rates use the scheduler's per-mode counters; the lifetime total uses the
+   * per-request counter summed over its disjoint cache_source series.
    */
   _applySglangPrefillSplit(txt, dtSec) {
     const compute = this._sglangPrefillComputeTokens(txt);
     const cached = this._sglangCachedTokens(txt);
-    if (cached != null) this.totalCachedTokens = cached;
+    this._setSglangCachedTotal(txt, cached);
     if (compute != null && cached != null) {
       this._setPrefillSplitRates(cached, compute, dtSec);
     }
+  }
+
+  /**
+   * Lifetime cache-served prompt tokens for Token totals / Cost compare:
+   * `sglang:cached_tokens_total` summed over every series. SGLang splits each
+   * request's cached prefix into DISJOINT device / host / storage parts
+   * (split_cached_prefix_by_tier), or writes one cache_source="total" series
+   * when a build reports no breakdown, so the sum is exactly the per-request
+   * `usage.prompt_tokens_details.cached_tokens` clients receive, and
+   * prompt − it equals realtime_tokens_total{mode="prefill_compute"}.
+   * The scheduler-side realtime{mode="prefill_cache"} counts prefix hits as
+   * prefill chunks are admitted; on long agent sessions it ran ~5 % of prompt
+   * tokens below the per-request count, so those cache hits were shown and
+   * priced as computed prompt tokens (#448). It stays the source for the live
+   * cached/uncached prefill tok/s split.
+   * @param {string} txt
+   * @returns {number | null}
+   */
+  _setSglangCachedTotal(txt, fallback) {
+    const perRequest = this._sglangRequestCachedTokens(txt);
+    if (perRequest != null) {
+      this.totalCachedTokens = perRequest;
+      this.totalCachedTokensSource = "sglang:request";
+    } else if (fallback != null) {
+      this.totalCachedTokens = fallback;
+      this.totalCachedTokensSource = "sglang:realtime";
+    }
+  }
+
+  _sglangRequestCachedTokens(txt) {
+    return (
+      this._getPromMetric(txt, "sglang:cached_tokens_total") ??
+      this._getPromMetric(txt, "sglang_cached_tokens_total")
+    );
   }
 
   _sglangCachedTokens(txt) {
@@ -3667,6 +4525,157 @@ export class LlmProbe {
   }
 
   // ─── llama.cpp native path ────────────────────────────────
+  /**
+   * Apply llama.cpp / halogen Prometheus counters when a native `/slots` payload
+   * carries no per-slot counters (halogen-flash-server only returns id/n_ctx).
+   *
+   * `llamacpp:prompt_tokens_total` counts computed (uncached) prompt tokens;
+   * `halogen:prompt_tokens_cached_total` is the cache-served share. The token
+   * ledger therefore wants their sum, while prefill tok/s follows the computed
+   * share and the cached share gets its own split rate.
+   *
+   * @param {string} txt
+   * @param {number} dtSec
+   * @returns {boolean} whether token counters were present
+   */
+  _applyLlamaCppMetrics(txt, dtSec) {
+    const predicted = this._getPromMetric(txt, "llamacpp:tokens_predicted_total");
+    const computedPrompt = this._getPromMetric(txt, "llamacpp:prompt_tokens_total");
+    const promptSeconds = this._getPromMetric(txt, "llamacpp:prompt_seconds_total");
+    const predictedSeconds = this._getPromMetric(txt, "llamacpp:tokens_predicted_seconds_total");
+    const cachedPrompt = this._getPromMetric(txt, "halogen:prompt_tokens_cached_total");
+    const processing = this._getPromMetric(txt, "llamacpp:requests_processing");
+    const deferred = this._getPromMetric(txt, "llamacpp:requests_deferred");
+    const kvUsage = this._getPromMetric(txt, "llamacpp:kv_cache_usage_ratio");
+    const kvUsed = this._getPromMetric(txt, "llamacpp:kv_cache_tokens");
+    const kvPool = this._getPromMetric(txt, "halogen:kv_pool_positions");
+
+    if (predicted == null && computedPrompt == null) return false;
+
+    const seeded = this._seedTokenCounts();
+    const dtValid = dtSec > 0 && dtSec < 10;
+    const prevSeconds = this._llamaCppSeconds;
+    let deltaOut = null;
+    let deltaIn = null;
+    let genInstant = null;
+    let prefillInstant = null;
+
+    if (seeded && dtValid) {
+      if (predicted != null) {
+        deltaOut = Math.max(0, predicted - this.lastTokenCounts.output);
+        // llama.cpp/halogen update the token counters only when a request
+        // completes, so dividing by the poll interval turns a long generation
+        // into a spike. The cumulative process-time counters give the actual
+        // request rate; fall back to the poll interval when they are absent.
+        const dSec =
+          predictedSeconds != null && prevSeconds?.predicted != null
+            ? predictedSeconds - prevSeconds.predicted
+            : null;
+        const basis = dSec != null && dSec > 0 ? dSec : dtSec;
+        genInstant = Math.max(0, Math.round((deltaOut / basis) * 100) / 100);
+      }
+      if (computedPrompt != null) {
+        deltaIn = Math.max(0, computedPrompt - this.lastTokenCounts.input);
+        const dSec =
+          promptSeconds != null && prevSeconds?.prompt != null
+            ? promptSeconds - prevSeconds.prompt
+            : null;
+        const basis = dSec != null && dSec > 0 ? dSec : dtSec;
+        prefillInstant = Math.max(0, Math.round((deltaIn / basis) * 100) / 100);
+      }
+    }
+    this._llamaCppSeconds = { prompt: promptSeconds, predicted: predictedSeconds };
+
+    // Counters that only move on completion leave most polls with Δ=0. Hold the
+    // last measured rate while the engine has work in flight, and for a short
+    // grace after it goes idle, so steady load does not flicker to 0.
+    const inFlight = processing != null && processing > 0;
+    const stepSec = Number.isFinite(dtSec) && dtSec > 0 ? dtSec : 0;
+    if ((genInstant ?? 0) > 0 || (prefillInstant ?? 0) > 0) {
+      this._llamaCppRateAgeSec = 0;
+    } else {
+      this._llamaCppRateAgeSec = Math.min(this._llamaCppRateAgeSec + stepSec, 24 * 3600);
+    }
+    if ((genInstant ?? 0) > 0) this._llamaCppLastGenTps = genInstant;
+    if ((prefillInstant ?? 0) > 0) this._llamaCppLastPrefillTps = prefillInstant;
+    const holdRates = inFlight || this._llamaCppRateAgeSec <= LLAMA_CPP_RATE_HOLD_SEC;
+    if (holdRates) {
+      this.generationTps = this._llamaCppLastGenTps;
+      this.prefillTps = this._llamaCppLastPrefillTps;
+    } else {
+      this.generationTps = 0;
+      this.prefillTps = 0;
+      this._llamaCppLastGenTps = 0;
+      this._llamaCppLastPrefillTps = 0;
+      this._llamaCppLastSplit = { cached: 0, uncached: 0 };
+    }
+
+    if (predicted != null) {
+      this.lastTokenCounts.output = predicted;
+      this.totalOutputTokens = predicted;
+    }
+    if (computedPrompt != null) {
+      this.lastTokenCounts.input = computedPrompt;
+      this.totalPromptTokens =
+        cachedPrompt != null ? computedPrompt + cachedPrompt : computedPrompt;
+    }
+    if (cachedPrompt != null) this.totalCachedTokens = cachedPrompt;
+
+    if (processing != null) {
+      this.requestsRunning = processing;
+      this.slotsActive = Math.max(0, Math.round(processing));
+    }
+    if (deferred != null) this.requestsWaiting = deferred;
+    this.decodeActive = processing != null && processing > 0;
+
+    // Cached vs computed prefill: the split helper also sets the prefix-cache
+    // hit rate from the lifetime counters.
+    if (cachedPrompt != null && computedPrompt != null) {
+      const prevCached = this.lastPrefillKinds?.cached ?? null;
+      const prevComputed = this.lastPrefillKinds?.computed ?? null;
+      this._setPrefillSplitRates(cachedPrompt, computedPrompt, dtSec);
+      this.prefillActive =
+        prevCached != null &&
+        prevComputed != null &&
+        dtValid &&
+        (cachedPrompt > prevCached || computedPrompt > prevComputed);
+    } else {
+      this._setPrefillSplitRates(null, null, dtSec);
+      this.prefillActive = deltaIn != null && deltaIn > 0;
+    }
+
+    // Same completion-only counters as decode: hold the last split while work
+    // is in flight, and drop it once the idle grace has passed.
+    if (!holdRates) {
+      this.cachedPrefillTps = 0;
+      this.uncachedPrefillTps = 0;
+    } else if ((this.cachedPrefillTps ?? 0) > 0 || (this.uncachedPrefillTps ?? 0) > 0) {
+      this._llamaCppLastSplit = {
+        cached: this.cachedPrefillTps ?? 0,
+        uncached: this.uncachedPrefillTps ?? 0,
+      };
+    } else if (cachedPrompt != null && computedPrompt != null) {
+      if ((this._llamaCppLastSplit.cached ?? 0) > 0) {
+        this.cachedPrefillTps = this._llamaCppLastSplit.cached;
+      }
+      if ((this._llamaCppLastSplit.uncached ?? 0) > 0) {
+        this.uncachedPrefillTps = this._llamaCppLastSplit.uncached;
+      }
+    }
+
+    if (kvUsage != null) {
+      this.kvCacheUsage = Math.min(1, Math.max(0, kvUsage));
+    }
+    if (kvPool != null) {
+      this.kvCacheTokens = kvPool;
+      if (kvUsed != null) {
+        this.kvCacheTokensAvailable = Math.max(0, kvPool - kvUsed);
+      }
+    }
+
+    return true;
+  }
+
   async _probeLlamaCpp() {
     this._clearEngineMemory();
     const now = Date.now();
@@ -3695,12 +4704,20 @@ export class LlmProbe {
           let promptedSum = 0;
           let cachedSum = 0;
           let sawCache = false;
+          let sawCounters = false;
 
           for (const slot of slots) {
             const slotId = slot.id ?? "default";
             const decoded = this._getSlotDecoded(slot);
             const prompted = this._getSlotPrefilled(slot);
             const cached = this._getSlotCached(slot);
+            const hasCounters =
+              slot.n_decoded != null ||
+              (Array.isArray(slot.next_token) && slot.next_token[0]?.n_decoded != null) ||
+              slot.n_prompt_tokens_processed != null ||
+              slot.n_prompt_tokens != null ||
+              slot.n_prompt_tokens_cache != null;
+            if (hasCounters) sawCounters = true;
             totalDecoded += decoded;
             promptedSum += prompted;
             if (cached != null) {
@@ -3725,6 +4742,27 @@ export class LlmProbe {
           this.generationTps = Math.max(0, Math.round(totalGen * 100) / 100);
           this._setPrefillTps(totalPrefill, totalGen > 0);
           if (sawCache) this._setPrefillSplitRates(cachedSum, promptedSum, dtSec);
+
+          // halogen-flash-server (and some llama.cpp builds) return only
+          // id/n_ctx from /slots; their counters live on /metrics.
+          if (!sawCounters) {
+            try {
+              const metricsRes = await this._fetch(`${this.baseUrl}/metrics`);
+              if (metricsRes.ok) {
+                const metricsTxt = await metricsRes.text();
+                if (!this._applyLlamaCppMetrics(metricsTxt, dtSec)) {
+                  this.measurementValid = false;
+                  this.measurementError = "llama.cpp /metrics has no token counters";
+                }
+              } else {
+                this.measurementValid = false;
+                this.measurementError = `llama.cpp /metrics returned ${metricsRes.status}`;
+              }
+            } catch (err) {
+              this.measurementValid = false;
+              this.measurementError = `llama.cpp /metrics failed: ${err.message}`;
+            }
+          }
         }
       }
     } catch {}
@@ -3745,7 +4783,11 @@ export class LlmProbe {
           this.modelPath = null;
         }
         if (raw) this.modelId = normalizeModelId(raw);
-        this.contextLength = props.total_context_length || props.context_length || this.contextLength;
+        this.contextLength =
+          props.total_context_length ||
+          props.context_length ||
+          props.default_generation_settings?.n_ctx ||
+          this.contextLength;
       }
     } catch {}
 
@@ -3776,6 +4818,27 @@ export class LlmProbe {
     return found ? sum : null;
   }
 
+  /** Read a bounded set of named stream ratios from the current TensorFold scrape. */
+  _getTensorFoldKvPools(body) {
+    const series = /^tensorfold:kv_cache_usage_ratio\{([^}]*)\}[ \t]+([\d.eE+-]+)(?:[ \t]+\d+(?:\.\d+)?)?[ \t]*\r?$/gm;
+    const pools = new Map();
+    for (const [, labels, value] of body.matchAll(series)) {
+      const ratio = Number(value);
+      if (!Number.isFinite(ratio) || ratio < 0) continue;
+      // Consume whole quoted label values so an unrelated value cannot look like a pool label.
+      const pool = [...labels.matchAll(/(\w+)="((?:[^"\\]|\\.)*)"/g)]
+        .find(([, key]) => key === "pool")?.[2];
+      if (!pool || pool.length > 32) continue;
+      // Ambiguous duplicate labels or an oversized vector cannot describe every stream.
+      if (pools.has(pool) || pools.size === 32) return null;
+      pools.set(pool, Math.min(1, ratio));
+    }
+    return pools.size > 1
+      ? [...pools].sort(([a], [b]) => a.localeCompare(b, "en", { numeric: true }))
+        .map(([pool, ratio]) => ({ pool, ratio }))
+      : null;
+  }
+
   /**
    * Max of Prometheus series matching `name` (avoids summing HiCache layers).
    * @param {string} body
@@ -3784,7 +4847,7 @@ export class LlmProbe {
    */
   _getPromMetricMax(body, name) {
     const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const re = new RegExp(`^${esc}(?:\\{[^}]*\\})?\\s+([\\d.eE+-]+)\\s*$`, "gm");
+    const re = new RegExp(`^${esc}(?:\\{[^}]*\\})?[ \\t]+([\\d.eE+-]+)(?:[ \\t]+\\d+(?:\\.\\d+)?)?[ \\t]*\\r?$`, "gm");
     let best = null;
     let m;
     while ((m = re.exec(body)) !== null) {
@@ -3802,6 +4865,23 @@ export class LlmProbe {
    * @param {string} labelValue
    * @returns {number | null}
    */
+  /** Map label value → value for one TensorFold per-part/per-rank series. */
+  _getPromLabeledSeries(body, name, labelKey) {
+    const escName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const escKey = labelKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`^${escName}\\{([^}]*)\\}\\s+([\\d.eE+-]+)\\s*$`, "gm");
+    const labelRe = new RegExp(`(?:^|,)\\s*${escKey}="([^"]*)"`);
+    const out = new Map();
+    let m;
+    while ((m = re.exec(body)) !== null) {
+      const value = parseFloat(m[2]);
+      if (!Number.isFinite(value)) continue;
+      const label = m[1].match(labelRe);
+      if (label) out.set(label[1], value);
+    }
+    return out;
+  }
+
   _getPromMetricLabeled(body, name, labelKey, labelValue) {
     const escName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const escKey = labelKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -3868,6 +4948,7 @@ export class LlmProbe {
     this.kvCacheTokens = null;
     this.kvCacheTokensAvailable = null;
     this.kvCacheMemoryBytes = null;
+    this.kvCacheUsageBasis = null;
   }
 
   /**
@@ -3886,6 +4967,9 @@ export class LlmProbe {
       this._getPromMetric(txt, "radiance:kv_cache_max_bytes");
     this.kvCacheTokens = tokens;
     this.kvCacheMemoryBytes = bytes;
+    // The vLLM usage gauge is the used fraction of this pool, whichever way the size was
+    // read; without a pool size there is no figure a consumer could derive against it.
+    this.kvCacheUsageBasis = tokens != null ? "pool" : null;
     if (tokens != null && this.kvCacheUsage != null && Number.isFinite(this.kvCacheUsage)) {
       const used = Math.min(1, Math.max(0, this.kvCacheUsage));
       this.kvCacheTokensAvailable = Math.max(0, Math.round(tokens * (1 - used)));
@@ -4077,13 +5161,14 @@ export class LlmProbe {
       modelId: this.models.length > 1 ? this.models[0] : this.modelId || null,
       modelPath: this.modelPath || null,
       /**
-       * Only vLLM and TensorFold report a version we read today; other backends stay null.
+       * Only vLLM, TensorFold and ignis report a version we read today; other backends stay null.
        * A probe that is no longer measuring (the endpoint closed, or an API key was added so
        * authOpen is false) must not keep presenting the version it last read, for the same
        * reason `models` is cleared below.
        */
       engineVersion:
-        metricsLive && (this.backendType === "vllm" || this.backendType === "tensorfold")
+        metricsLive &&
+        (this.backendType === "vllm" || this.backendType === "tensorfold" || this.backendType === "ignis")
           ? this.engineVersion
           : null,
       models: metricsLive ? [...this.models] : [],
@@ -4093,6 +5178,15 @@ export class LlmProbe {
       gpuMemoryUtilization: this.gpuMemoryUtilization,
       slotsActive: this.slotsActive,
       slotsTotal: this.slotsTotal,
+      /** Normalised slot view; unknown values stay null. */
+      slots: {
+        total: this.slotsTotal > 0 ? this.slotsTotal : null,
+        running: this.requestsRunning,
+        waiting: this.requestsWaiting,
+        prefilling: this.prefillActive === true,
+        decoding: this.decodeActive === true,
+        idle: this.requestsRunning === 0 && this.requestsWaiting === 0,
+      },
       generationTps: this.generationTps,
       perStreamTps: this.perStreamTps,
       perStreamPrefillTps: this.perStreamPrefillTps,
@@ -4106,10 +5200,15 @@ export class LlmProbe {
       totalOutputTokens: this.totalOutputTokens,
       totalPromptTokens: this.totalPromptTokens ?? null,
       totalCachedTokens: this.totalCachedTokens ?? null,
+      totalCachedTokensSource: this.totalCachedTokensSource ?? null,
       prefillProgressTokens: this.backendType === "tensorfold" ? this.prefillProgressTokens ?? null : null,
       generationProgressTokens: this.backendType === "tensorfold" ? this.generationProgressTokens ?? null : null,
       kvCacheUsage: this.kvCacheUsage,
+      kvPoolUsage: this.backendType === "tensorfold" ? this.kvPoolUsage : null,
+      kvCacheUsageBasis: this.kvCacheUsageBasis,
       cache: this.cache,
+      /** TensorFold multi-rank topology and per-node readings; null for single-rank engines. */
+      cluster: this.backendType === "tensorfold" ? this.cluster ?? null : null,
       cacheHistograms: this.cacheHistograms,
       kvCacheTokens: this.kvCacheTokens,
       kvCacheTokensAvailable: this.kvCacheTokensAvailable,
@@ -4126,6 +5225,27 @@ export class LlmProbe {
       e2eP95Seconds: this.e2eP95Seconds,
       itlP95Seconds: this.itlP95Seconds,
       mtpAcceptanceRate: this.mtpAcceptanceRate,
+      prefillSecondsTotal: this.prefillSecondsTotal,
+      prefillCountTotal: this.prefillCountTotal,
+      decodeSecondsTotal: this.decodeSecondsTotal,
+      decodeCountTotal: this.decodeCountTotal,
+      ttftSecondsTotal: this.ttftSecondsTotal,
+      ttftCountTotal: this.ttftCountTotal,
+      latencySecondsTotal: this.latencySecondsTotal,
+      latencyCountTotal: this.latencyCountTotal,
+      tpotSecondsTotal: this.tpotSecondsTotal,
+      tpotCountTotal: this.tpotCountTotal,
+      decodeRoundsTotal: this.decodeRoundsTotal,
+      prefixCacheQueriesTotal: this.prefixCacheQueriesTotal,
+      prefixCacheHitsTotal: this.prefixCacheHitsTotal,
+      mtpDraftedTotal: this.mtpDraftedTotal,
+      mtpAcceptedTotal: this.mtpAcceptedTotal,
+      deviceMemoryBytes: this.deviceMemoryBytes,
+      deviceMemoryPeakBytes: this.deviceMemoryPeakBytes,
+      clientDisconnectionsTotal: this.clientDisconnectionsTotal,
+      requestLatencySeconds: this.requestLatencySeconds,
+      prefillP95Seconds: this.prefillP95Seconds,
+      decodeP95Seconds: this.decodeP95Seconds,
       measurementValid: this.measurementValid,
       measurementError: this.measurementError,
       posture: this._buildPosture(),
@@ -4146,6 +5266,14 @@ export class LlmProbe {
       gpuMemoryUtilization: null,
       slotsActive: 0,
       slotsTotal: 0,
+      slots: {
+        total: null,
+        running: null,
+        waiting: null,
+        prefilling: false,
+        decoding: false,
+        idle: false,
+      },
       generationTps: 0,
       perStreamTps: null,
       perStreamPrefillTps: null,
@@ -4158,10 +5286,14 @@ export class LlmProbe {
       uncachedPrefillTps: null,
       totalOutputTokens: 0,
       totalCachedTokens: null,
+      totalCachedTokensSource: null,
       prefillProgressTokens: null,
       generationProgressTokens: null,
       kvCacheUsage: null,
+      kvPoolUsage: null,
+      kvCacheUsageBasis: null,
       cache: null,
+      cluster: null,
       cacheHistograms: null,
       kvCacheTokens: null,
       kvCacheTokensAvailable: null,
@@ -4177,6 +5309,27 @@ export class LlmProbe {
       e2eP95Seconds: null,
       itlP95Seconds: null,
       mtpAcceptanceRate: null,
+      prefillSecondsTotal: null,
+      prefillCountTotal: null,
+      decodeSecondsTotal: null,
+      decodeCountTotal: null,
+      ttftSecondsTotal: null,
+      ttftCountTotal: null,
+      latencySecondsTotal: null,
+      latencyCountTotal: null,
+      tpotSecondsTotal: null,
+      tpotCountTotal: null,
+      decodeRoundsTotal: null,
+      prefixCacheQueriesTotal: null,
+      prefixCacheHitsTotal: null,
+      mtpDraftedTotal: null,
+      mtpAcceptedTotal: null,
+      deviceMemoryBytes: null,
+      deviceMemoryPeakBytes: null,
+      clientDisconnectionsTotal: null,
+      requestLatencySeconds: null,
+      prefillP95Seconds: null,
+      decodeP95Seconds: null,
       measurementValid: true,
       measurementError: null,
       posture: this._buildPosture(),

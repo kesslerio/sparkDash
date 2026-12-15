@@ -179,6 +179,27 @@ export async function readServerGenerationTokens(baseUrl, opts = {}) {
         /^splash_decode_output_tokens_total(?:\{[^}]*\})?\s+([\d.eE+-]+)\s*$/gm
       );
       if (splash != null) return splash;
+      // infernix — committed output tokens, counted from server start.
+      const infernix = fromSeries(
+        /^infernix_generation_tokens_total(?:\{[^}]*\})?\s+([\d.eE+-]+)\s*$/gm
+      );
+      if (infernix != null) return infernix;
+    }
+  } catch {
+    /* try next */
+  }
+
+  // ignis (gpillon/ignis) serves its Prometheus text at /ui/metrics on the API port;
+  // ignis_decoded_tokens_total counts each token as it is emitted.
+  try {
+    const res = await fetch(`${baseUrl}/ui/metrics`, {
+      signal: AbortSignal.timeout(5_000),
+      headers,
+    });
+    if (res.ok) {
+      const m = /^ignis_decoded_tokens_total(?:\{[^}]*\})?\s+([\d.eE+-]+)\s*$/m.exec(await res.text());
+      const v = m ? parseFloat(m[1]) : NaN;
+      if (Number.isFinite(v)) return v;
     }
   } catch {
     /* try next */

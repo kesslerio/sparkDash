@@ -6,6 +6,7 @@ import type {
   AlertsResponse,
   ActivityEvent,
   ActivityEventsPage,
+  ApiError as ApiErrorBody,
   GpuClockPersistKind,
   EnergyHistory,
   MonthlyEnergy,
@@ -31,6 +32,7 @@ import type {
   LlmLauncherInput,
   LlmMetrics,
   LlmDailyResponse,
+  LlmInsightsResponse,
   MetricsHistoryRange,
   MetricsHistoryResponse,
   ModelDiscoveryResponse,
@@ -61,6 +63,7 @@ import type {
   StorageScanJob,
   StorageScanRequest,
   StorageScanSnapshot,
+  AgentJunkResult,
   StorageStatus,
   StorageContext,
   StorageFolders,
@@ -69,6 +72,7 @@ import type {
   StorageQuarantineItem,
   StorageQuarantineResult,
   StorageAdvice,
+  UpdateStatus,
 } from "./types";
 import { authHeaders, reportAuthRequired } from "./authToken";
 
@@ -80,12 +84,14 @@ export class ApiError extends Error {
   readonly code: string | undefined;
   /** Set by delete routes when part of the work was done before the failure. */
   readonly partial: boolean;
-  constructor(message: string, status: number, code?: string, partial = false) {
+  readonly i18n?: ApiErrorBody["i18n"];
+  constructor(message: string, status: number, code?: string, partial = false, i18n?: ApiErrorBody["i18n"]) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.partial = partial;
+    this.i18n = i18n;
   }
 }
 
@@ -103,12 +109,13 @@ export async function apiFetch<T>(path: string, opts?: RequestInit): Promise<T> 
   if (!res.ok) {
     // The server wants a token we do not have (or ours is stale): ask for one.
     if (res.status === 401) reportAuthRequired();
-    const body = await res.json().catch(() => ({ error: res.statusText }));
+    const body = await res.json().catch(() => ({ error: res.statusText })) as Partial<ApiErrorBody> | null;
     throw new ApiError(
-      body.error || `HTTP ${res.status}`,
+      body?.error || `HTTP ${res.status}`,
       res.status,
-      typeof body.code === "string" ? body.code : undefined,
-      body.partial === true
+      typeof body?.code === "string" ? body.code : undefined,
+      body?.partial === true,
+      body?.i18n,
     );
   }
   return res.json();
@@ -667,6 +674,7 @@ export function checkHermes(id: string): Promise<{ success: boolean }> {
 export interface PowerResult {
   success: boolean;
   message?: string;
+  i18n?: ApiErrorBody["i18n"];
   output?: string;
   mac?: string;
   broadcast?: string;
@@ -858,6 +866,11 @@ export function fetchStorageContext(id: string): Promise<StorageContext> {
   return apiFetch(storageUrl(id, "/context"));
 }
 
+/** Remove agent junk: what coding agents left behind on the unit, with a smart guess per item (read-only). */
+export function fetchAgentJunk(id: string): Promise<AgentJunkResult> {
+  return apiFetch(storageUrl(id, "/agent-junk"));
+}
+
 /** The latest scan job and, when it changed since `since`, the scan result. */
 export function fetchStorageScan(id: string, since?: number): Promise<StorageScanSnapshot> {
   return apiFetch(storageUrl(id, since ? `/scan?since=${since}` : "/scan"));
@@ -954,6 +967,11 @@ export function fetchHermesUpdates(id: string): Promise<HermesUpdatesResponse> {
 /** Server health and auth posture (bind host, authMode). */
 export function fetchHealth(): Promise<HealthResponse> {
   return apiFetch("/api/health");
+}
+
+/** The server's cached comparison with upstream `main`; silent when it cannot check. */
+export function fetchUpdateStatus(): Promise<UpdateStatus> {
+  return apiFetch("/api/update-status");
 }
 
 // ─── Global settings ──────────────────────────────────────
@@ -1198,6 +1216,38 @@ export function getGpuHistory(sparkId: string, windowMs: number): Promise<GpuHis
 }
 
 /** The 48 h / 30 d unit history (Settings → Metrics history; `{ enabled: false }` while off). */
-export function getUnitHistory(sparkId: string, range: MetricsHistoryRange): Promise<MetricsHistoryResponse> {
-  return apiFetch<MetricsHistoryResponse>(`/api/sparks/${encodeURIComponent(sparkId)}/history?range=${range}`);
+export function getUnitHistory(
+  sparkId: string,
+  range: MetricsHistoryRange,
+  withCounts = false
+): Promise<MetricsHistoryResponse> {
+  const counts = withCounts ? "&counts=1" : "";
+  return apiFetch<MetricsHistoryResponse>(
+    `/api/sparks/${encodeURIComponent(sparkId)}/history?range=${range}${counts}`
+  );
+}
+
+/** Queue/knee/cache insights for one LLM endpoint (`{ enabled: false }` while metrics history is off). */
+export function getLlmInsights(
+  sparkId: string,
+  port: number,
+  range: MetricsHistoryRange
+): Promise<LlmInsightsResponse> {
+  const params = new URLSearchParams({ port: String(port), range });
+  return apiFetch<LlmInsightsResponse>(
+    `/api/sparks/${encodeURIComponent(sparkId)}/llm/insights?${params.toString()}`
+  );
+}
+
+/** Install the pinned spark-attic release after explicit user confirmation. */
+export function installSparkAttic(id: string, sudoPassword?: string): Promise<{ success: boolean }> {
+  return apiFetch(`/api/sparks/${encodeURIComponent(id)}/attic/install`, { method: "POST", body: JSON.stringify({ confirm: true, stopDesktopConfirmed: true, ...(sudoPassword ? { sudoPassword } : {}) }) });
+}
+
+export function fetchAtticInstallFlags(id: string): Promise<{ passwordAllowed: boolean; plainPasswordAllowed: boolean }> {
+  return apiFetch(`/api/sparks/${encodeURIComponent(id)}/attic/install`);
+}
+
+export function fetchAtticInstallStatus(id: string): Promise<{ installed: boolean | null }> {
+  return apiFetch(`/api/sparks/${encodeURIComponent(id)}/attic/status`);
 }

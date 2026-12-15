@@ -1,4 +1,5 @@
 import { act } from "react";
+import { TRAINING_ID } from "./constants";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setLocale } from "./i18n";
 import { makeSpark } from "./testing/fixtures";
@@ -8,6 +9,7 @@ import App from "./App";
 const mocks = vi.hoisted(() => ({
   snapshot: {} as Record<string, unknown>,
   navigate: vi.fn(), replace: vi.fn(), fetchSettings: vi.fn(), fetchHealth: vi.fn(),
+  fetchUpdateStatus: vi.fn(),
   fetchSparks: vi.fn(), reorderSparks: vi.fn(),
 }));
 vi.mock("./hooks/useSnapshot", () => ({ useSnapshot: () => mocks.snapshot }));
@@ -15,7 +17,14 @@ vi.mock("./hooks/useRoute", () => ({ useAppRoute: () => ({ mode: "dashboard" }),
 vi.mock("./hooks/useFleetAlerts", () => ({ useFleetAlerts: () => ({ rows: [], ready: false }) }));
 vi.mock("./hooks/useBrowserAlerts", () => ({ useBrowserAlerts: () => {} }));
 vi.mock("./hooks/useSmoothWheel", () => ({ useSmoothWheel: () => {} }));
-vi.mock("./api/client", () => ({ fetchSettings: mocks.fetchSettings, fetchHealth: mocks.fetchHealth, fetchSparks: mocks.fetchSparks, reorderSparks: mocks.reorderSparks }));
+vi.mock("./api/client", () => ({
+  fetchSettings: mocks.fetchSettings,
+  fetchHealth: mocks.fetchHealth,
+  fetchUpdateStatus: mocks.fetchUpdateStatus,
+  fetchSparks: mocks.fetchSparks,
+  reorderSparks: mocks.reorderSparks,
+}));
+vi.mock("./components/TrainingPage/TrainingPage", () => ({ TrainingPage: () => <div data-training-page /> }));
 vi.mock("./components/OverviewPage/OverviewPage", () => ({ OverviewPage: () => null }));
 vi.mock("./components/SparkPage/SparkPage", () => ({ SparkPage: () => null }));
 vi.mock("./components/TokensPage/TokensPage", () => ({ TokensPage: () => null }));
@@ -50,6 +59,14 @@ beforeEach(async () => {
   mocks.snapshot = { sparks: [makeSpark("alpha")], activeId: "__overview__", activeSpark: null, connected: true, lastValidSnapshotAt: Date.now(), snapshotError: null, refreshInterval: 2000, setActiveId: vi.fn(), serverAlerts: [] };
   mocks.fetchSettings.mockResolvedValue({});
   mocks.fetchHealth.mockResolvedValue({ authMode: "token", version: "test" });
+  mocks.fetchUpdateStatus.mockResolvedValue({
+    enabled: true,
+    currentVersion: "test",
+    latestVersion: null,
+    updateAvailable: null,
+    notes: null,
+    checkedAt: null,
+  });
 });
 
 afterEach(async () => {
@@ -58,6 +75,25 @@ afterEach(async () => {
 });
 
 describe("application shell localization", () => {
+  it("redirects a disabled training deep link and does not expose its navigation", async () => {
+    mocks.snapshot.activeId = TRAINING_ID;
+    const { container } = render(<App />);
+    await flush();
+    expect(mocks.navigate).toHaveBeenCalledWith("__overview__");
+    expect(container.querySelector("[data-training-page]")).toBeNull();
+    expect(container.querySelector('a[href="/training"]')).toBeNull();
+  });
+
+  it("opens the enabled training page, even without any configured devices", async () => {
+    mocks.snapshot = { ...mocks.snapshot, sparks: [], activeId: TRAINING_ID };
+    mocks.fetchSettings.mockResolvedValue({ trainingProgressEnabled: true });
+    const { container } = render(<App />);
+    await flush();
+    expect(container.querySelector("[data-training-page]")).not.toBeNull();
+    expect(container.querySelector('a[href="/training"]')).not.toBeNull();
+    expect(mocks.navigate).not.toHaveBeenCalledWith("__overview__");
+  });
+
   it("updates generated commands, keeps English aliases and query, and navigates by the original IDs", async () => {
     render(<App />);
     await flush();

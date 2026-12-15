@@ -38,6 +38,14 @@ def fixture(name: str) -> str:
     return (FIXTURES / name).read_text("utf-8")
 
 
+def netstat_text(rx: int, tx: int) -> str:
+    """A `netstat -ib -I <iface>` link row with the given byte counters."""
+    return (
+        "Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll\n"
+        f"en1        1500  <Link#9>    ab:cd:ef:00:11    100     0   {rx}     90     0   {tx}     0\n"
+    )
+
+
 def proc(pid: int, argv: str, ppid: int = 1) -> dict:
     argv_list = argv.split()
     return {
@@ -232,26 +240,58 @@ class ModelExtractionTests(unittest.TestCase):
 class ParsingTests(unittest.TestCase):
     """Shared arithmetic with the SSH collector: same fixture, same numbers."""
 
+    def test_physical_memory_and_pressure_use_native_counters(self):
+        vm = agent.parse_vm_stat("Pages occupied by compressor: 65536.\n")
+        counters = {
+            "hw.memsize": "17179869184", "hw.pagesize": "16384",
+            "vm.page_pageable_internal_count": "327680", "vm.page_pageable_external_count": "196608",
+            "vm.page_free_count": "262144", "vm.page_wired_count": "131072", "vm.page_purgeable_count": "32768",
+            "kern.memorystatus_vm_pressure_level": "1",
+        }
+        mem = agent.unified_memory(vm, 17179869184, counters)
+        self.assertEqual(mem["physical"], {"apps": 4608, "wired": 2048, "compressed": 1024, "cached": 3584, "free": 4096, "other": 1024})
+        self.assertEqual(mem["used"], 8704)
+        self.assertEqual(mem["memoryPressure"], "normal")
+        self.assertEqual(mem["oomRisk"], "low")
+        counters.pop("kern.memorystatus_vm_pressure_level")
+        self.assertEqual(agent.unified_memory(vm, 17179869184, counters)["oomRisk"], None)
+
     def test_vm_stat_and_sysctl_match_the_ssh_collector_fixture_expectations(self):
         vm = agent.parse_vm_stat(fixture("vm_stat.txt"))
         memsize = int(agent.parse_sysctl(fixture("sysctl.txt"))["hw.memsize"])
         mem = agent.unified_memory(vm, memsize)
         self.assertEqual(vm["pageSize"], 16384)
         self.assertEqual(mem["total"], 262144)
-        self.assertEqual(mem["gpuUsed"], 185502)
-        self.assertEqual(mem["cpuUsed"], 9802)
+        self.assertEqual(mem["gpuUsed"], 0)  # no driver figure: the pool stays unsplit
+        self.assertEqual(mem["cpuUsed"], 195304)
         self.assertEqual(mem["used"], 195304)
         self.assertEqual(mem["available"], 66840)
         self.assertEqual(mem["percentage"], 75)
-        self.assertEqual(mem["oomRisk"], "medium")
+        self.assertIsNone(mem["oomRisk"])
 
     def test_an_unwired_idle_model_still_counts_as_used(self):
         vm = agent.parse_vm_stat(fixture("vm_stat-unwired.txt"))
         memsize = int(agent.parse_sysctl(fixture("sysctl.txt"))["hw.memsize"])
         mem = agent.unified_memory(vm, memsize)
-        self.assertEqual(mem["gpuUsed"], 4585)
-        self.assertEqual(mem["cpuUsed"], 192794)
+        self.assertEqual(mem["gpuUsed"], 0)
         self.assertEqual(mem["used"], 197379)
+
+    def test_gpu_share_is_the_driver_figure_not_wired_memory(self):
+        vm = agent.parse_vm_stat(fixture("vm_stat.txt"))
+        memsize = int(agent.parse_sysctl(fixture("sysctl.txt"))["hw.memsize"])
+        ioreg = '"In use system memory"=104857600\n"In use system memory"=52428800\n'
+        mem = agent.unified_memory(vm, memsize, None, agent.parse_gpu_in_use_bytes(ioreg))
+        self.assertEqual(mem["gpuUsed"], 150)  # 100 + 50 MiB across accelerators
+        self.assertEqual(mem["cpuUsed"], 195304 - 150)
+        self.assertEqual(mem["used"], 195304)
+        self.assertNotEqual(mem["gpuUsed"], round(vm["wired"] * vm["pageSize"] / agent.MB))
+
+    def test_gpu_share_reading_edge_cases(self):
+        self.assertIsNone(agent.parse_gpu_in_use_bytes(""))
+        self.assertIsNone(agent.parse_gpu_in_use_bytes('"Device Utilization %"=3'))
+        self.assertEqual(agent.gpu_share_mb(0, 1000), 0)  # a real zero stays a reading
+        self.assertIsNone(agent.gpu_share_mb(None, 1000))
+        self.assertIsNone(agent.gpu_share_mb(2000 * agent.MB, 1000))  # above the pool's use
 
     def test_boot_time_and_swap(self):
         sys = agent.parse_sysctl(fixture("sysctl.txt"))
@@ -281,6 +321,152 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(len(disks), 1)
         self.assertEqual(disks[0]["label"], "/System/Volumes/Data")
         self.assertEqual(disks[0]["total"], 948534)
+
+    def test_df_includes_external_volumes_and_skips_recovery_and_system_mounts(self):
+        sample = "\n".join([
+            "Filesystem         1024-blocks      Used  Available Capacity iused       ifree %iused  Mounted on",
+            "/dev/disk3s1s1       482746452  13433800  309939412     5%  486811  3099394120    0%   /",
+            "devfs                      205       205          0   100%     711           0  100%   /dev",
+            "/dev/disk3s6         482746452   4194324  309939412     2%       4  3099394120    0%   /System/Volumes/VM",
+            "/dev/disk3s5         482746452 143185356  309939412    32% 2073200  3099394120    0%   /System/Volumes/Data",
+            "map auto_home                0         0          0   100%       0           0     -   /System/Volumes/Data/home",
+            "/dev/disk3s3         482746452   1938708  309939412     1%      59  3099394120    0%   /Volumes/Recovery",
+            "/dev/disk5s1        1953394756 150374752 1802727180     8%  861492 18027271800    0%   /Volumes/MacData",
+            "/dev/disk6s1        1048576000 104857600  943718400    10%     100  9437184000    0%   /Volumes/My 2TB Drive",
+        ])
+        original = agent.run
+        agent.run = lambda cmd, timeout=1: sample
+        try:
+            disks = agent.disk_stats()
+        finally:
+            agent.run = original
+        self.assertEqual(
+            [(d["device"], d["label"]) for d in disks],
+            [
+                ("disk3s5", "/System/Volumes/Data"),
+                ("disk5s1", "/Volumes/MacData"),
+                ("disk6s1", "/Volumes/My 2TB Drive"),
+            ],
+        )
+        self.assertEqual(disks[1]["total"], 1907612)
+
+    def test_parse_ioreg_disk_bytes_handles_property_order_and_driver_fallback(self):
+        sample = "\n".join([
+            "+-o IOBlockStorageDriver  <class IOBlockStorageDriver, id 0x1>",
+            '  |   "Statistics" = {"Bytes (Read)"=1000,"Bytes (Write)"=2000}',
+            "  +-o External Media  <class IOMedia, id 0x2>",
+            '    |   "BSD Name" = "disk6"',
+            "+-o MacData@1  <class AppleAPFSVolume, id 0x3>",
+            '  |   "Statistics" = {"Bytes read from block device"=3000,"Bytes written to block device"=4000}',
+            '  |   "BSD Name" = "disk5s1"',
+            "+-o Data@5  <class AppleAPFSVolume, id 0x4>",
+            '  |   "BSD Name" = "disk3s5"',
+            '  |   "Statistics" = {"Bytes read from block device"=5000,"Bytes written to block device"=6000}',
+        ])
+        parsed = agent.parse_ioreg_disk_bytes(sample)
+        self.assertEqual(parsed["disk6"], (1000, 2000))
+        self.assertEqual(parsed["disk5s1"], (3000, 4000))
+        self.assertEqual(parsed["disk3s5"], (5000, 6000))
+
+    def test_disk_stats_computes_per_disk_speeds_from_ioreg_deltas(self):
+        df_text = "\n".join([
+            "Filesystem 1024-blocks Used Available Capacity iused ifree %iused Mounted on",
+            "/dev/disk3s5 482746452 143185356 309939412 32% 1 1 0% /System/Volumes/Data",
+            "/dev/disk5s1 1953394756 150374752 1802727180 8% 1 1 0% /Volumes/MacData",
+        ])
+        ioreg_t1 = "\n".join([
+            "+-o Data  <class AppleAPFSVolume, id 0x1>",
+            '  |   "BSD Name" = "disk3s5"',
+            '  |   "Statistics" = {"Bytes read from block device"=1000,"Bytes written to block device"=2000}',
+            "+-o MacData  <class AppleAPFSVolume, id 0x2>",
+            '  |   "Statistics" = {"Bytes read from block device"=10000,"Bytes written to block device"=20000}',
+            '  |   "BSD Name" = "disk5s1"',
+        ])
+        ioreg_t2 = "\n".join([
+            "+-o Data  <class AppleAPFSVolume, id 0x1>",
+            '  |   "BSD Name" = "disk3s5"',
+            '  |   "Statistics" = {"Bytes read from block device"=5000,"Bytes written to block device"=10000}',
+            "+-o MacData  <class AppleAPFSVolume, id 0x2>",
+            '  |   "Statistics" = {"Bytes read from block device"=30000,"Bytes written to block device"=60000}',
+            '  |   "BSD Name" = "disk5s1"',
+        ])
+        original_run = agent.run
+        original_mono = agent.time.monotonic
+        original_last = agent._LAST_DISK_IO
+        state = {"ioreg": ioreg_t1, "t": 100.0}
+        agent.run = lambda cmd, timeout=1: df_text if cmd[0] == "df" else state["ioreg"]
+        agent.time.monotonic = lambda: state["t"]
+        agent._LAST_DISK_IO = None
+        try:
+            first = agent.disk_stats()
+            self.assertEqual(first[0]["readSpeed"], 0)
+            state["ioreg"] = ioreg_t2
+            state["t"] = 102.0
+            second = agent.disk_stats()
+        finally:
+            agent.run = original_run
+            agent.time.monotonic = original_mono
+            agent._LAST_DISK_IO = original_last
+        self.assertEqual(second[0]["readSpeed"], 2000)
+        self.assertEqual(second[0]["writeSpeed"], 4000)
+        self.assertEqual(second[1]["readSpeed"], 10000)
+        self.assertEqual(second[1]["writeSpeed"], 20000)
+
+    def test_parse_ioreg_disk_bytes_scopes_stats_to_nodes_in_nested_apfs_trees(self):
+        # Real `ioreg -r -c IOBlockStorageDriver -k Statistics -l` shape (Mac mini,
+        # trimmed to two trees): driver -> whole-disk IOMedia -> partition scheme ->
+        # APFS container scheme/media/container -> synthetic media -> volumes.
+        parsed = agent.parse_ioreg_disk_bytes(fixture("ioreg.txt"))
+        # Whole-disk IOMedia directly under each IOBlockStorageDriver inherits the
+        # driver's raw counters (Samsung 970 EVO Plus 2TB, then the internal APPLE SSD).
+        self.assertEqual(parsed["disk4"], (626916917248, 423416738304))
+        self.assertEqual(parsed["disk0"], (4387984588800, 1780303220736))
+        # APFS volumes report their own Statistics wherever the properties sit.
+        self.assertEqual(parsed["disk5s1"], (623817478144, 417254617088))
+        self.assertEqual(parsed["disk1s1"], (2146304, 20480))
+        # Plain partitions (EFI/MSR/data) and synthetic container media have no
+        # Statistics of their own and must not inherit any.
+        for absent in ("disk4s1", "disk4s2", "disk4s3", "disk5", "disk1"):
+            self.assertNotIn(absent, parsed)
+        # The AppleAPFSContainerScheme counters (626770640896 read) belong to a node
+        # without a BSD Name and must not land on any device.
+        self.assertNotIn(626770640896, [read for read, _write in parsed.values()])
+
+    def test_disk_stats_maps_sealed_root_snapshot_to_its_base_volume_io(self):
+        df_text = "\n".join([
+            "Filesystem 1024-blocks Used Available Capacity iused ifree %iused Mounted on",
+            "/dev/disk3s1s1 482746452 13433800 309939412 5% 1 1 0% /",
+        ])
+        ioreg_t1 = "\n".join([
+            "+-o System  <class AppleAPFSVolume, id 0x1>",
+            '  |   "BSD Name" = "disk3s1"',
+            '  |   "Statistics" = {"Bytes read from block device"=1000,"Bytes written to block device"=2000}',
+        ])
+        ioreg_t2 = "\n".join([
+            "+-o System  <class AppleAPFSVolume, id 0x1>",
+            '  |   "BSD Name" = "disk3s1"',
+            '  |   "Statistics" = {"Bytes read from block device"=4001,"Bytes written to block device"=5001}',
+        ])
+        original_run = agent.run
+        original_mono = agent.time.monotonic
+        original_last = agent._LAST_DISK_IO
+        state = {"ioreg": ioreg_t1, "t": 10.0}
+        agent.run = lambda cmd, timeout=1: df_text if cmd[0] == "df" else state["ioreg"]
+        agent.time.monotonic = lambda: state["t"]
+        agent._LAST_DISK_IO = None
+        try:
+            agent.disk_stats()
+            state["ioreg"] = ioreg_t2
+            state["t"] = 11.0
+            second = agent.disk_stats()
+        finally:
+            agent.run = original_run
+            agent.time.monotonic = original_mono
+            agent._LAST_DISK_IO = original_last
+        self.assertEqual(len(second), 1)
+        self.assertEqual(second[0]["device"], "disk3s1s1")
+        self.assertEqual(second[0]["readSpeed"], 3001)
+        self.assertEqual(second[0]["writeSpeed"], 3001)
 
     def test_iostat_reads_the_second_sample(self):
         text = (
@@ -743,6 +929,110 @@ class ServeTests(unittest.TestCase):
             agent.collect_snapshot = original
 
 
+
+
+class NetworkProbeTests(unittest.TestCase):
+    def test_probe_serves_counters_for_its_interface_only(self):
+        probe = agent.NetworkProbe()
+        with patch.object(agent, "default_interface", return_value="en1"), \
+             patch.object(agent, "run", lambda cmd, timeout=1: netstat_text(10, 20)):
+            probe._refresh()
+        self.assertEqual(probe.counters_for("en1"), {"name": "en1", "rxBytes": 10, "txBytes": 20})
+        self.assertIsNone(probe.counters_for("en0"))
+        self.assertIsNone(probe.counters_for(None))
+
+    def test_probe_counters_expire_past_the_max_age(self):
+        probe = agent.NetworkProbe()
+        with patch.object(agent, "default_interface", return_value="en1"), \
+             patch.object(agent, "run", lambda cmd, timeout=1: netstat_text(10, 20)):
+            probe._refresh()
+        self.assertIsNotNone(probe.counters_for("en1"))
+        future = probe._at + agent.NETWORK_COUNTER_MAX_AGE_S + 0.5
+        with patch.object(agent.time, "monotonic", return_value=future):
+            self.assertIsNone(probe.counters_for("en1"), "a dead probe must not pin old counters forever")
+
+    def test_network_stats_reads_the_probe_and_falls_back_inline(self):
+        probe = agent.NetworkProbe()
+        with patch.object(agent, "default_interface", return_value="en1"), \
+             patch.object(agent, "run", lambda cmd, timeout=1: netstat_text(10, 20)):
+            probe._refresh()
+
+        def no_inline_netstat(cmd, timeout=1):
+            if cmd[0] == "netstat":
+                raise AssertionError("fresh probe counters must not trigger an inline netstat")
+            return "192.168.9.6\n"
+
+        with patch.object(agent, "default_interface", return_value="en1"), \
+             patch.object(agent, "run", no_inline_netstat):
+            network, notes = agent.network_stats(probe)
+        self.assertEqual(network["interfaces"][0]["rxBytes"], 10)
+        self.assertEqual(network["interfaces"][0]["ip"], "192.168.9.6")
+        self.assertEqual(notes, [])
+
+        cold = agent.NetworkProbe()  # never refreshed: the one-shot inline read still works
+        def netstat_only(cmd, timeout=1):
+            return netstat_text(30, 40) if cmd[0] == "netstat" else "192.168.9.7\n"
+
+        with patch.object(agent, "default_interface", return_value="en1"), \
+             patch.object(agent, "run", netstat_only):
+            network, notes = agent.network_stats(cold)
+        self.assertEqual(network["interfaces"][0]["rxBytes"], 30)
+
+    def test_served_sample_stamps_moving_network_counters_even_when_serve_stale(self):
+        """The regression behind Network 0 B/s: a server polling faster than the
+        build must never diff the same byte counters twice, on either serve path."""
+        release = threading.Event()
+
+        def collect(inventory, **kwargs):
+            release.wait(2)
+            return {
+                "schema": agent.SCHEMA,
+                "network": {"primaryInterface": "en1",
+                            "interfaces": [{"name": "en1", "rxBytes": 100, "txBytes": 7,
+                                            "ip": "192.168.9.6", "operstate": "up"}]},
+                "unavailable": [],
+            }
+
+        probe = agent.NetworkProbe()
+
+        def drive(rx):
+            text = netstat_text(rx, rx + 5)
+            with patch.object(agent, "default_interface", return_value="en1"), \
+                 patch.object(agent, "run", lambda cmd, timeout=1: text):
+                probe._refresh()
+
+        drive(500)
+        with patch.object(agent, "collect_snapshot", side_effect=collect), \
+             patch.object(agent, "COLLECT_DEADLINE_S", 0.02):
+            cache = agent.SampleCache({}, False, network_probe=probe, ttl=60)
+            try:
+                self.assertEqual(cache.get()["status"], "pending")
+                release.set()
+                cache._worker.join(2)
+                served = cache.get()
+                self.assertEqual(served["network"]["interfaces"][0]["rxBytes"], 500,
+                                 "a fresh serve must carry the probe's counters, not the build's frozen ones")
+
+                drive(900)
+                served = cache.get()
+                self.assertEqual(served["network"]["interfaces"][0]["rxBytes"], 900)
+
+                release.clear()  # block the next build so the old sample is served stale
+                stale_now = cache._at + 61
+                with patch.object(agent.time, "monotonic", return_value=stale_now):
+                    self.assertTrue(cache.get()["sampleStale"])
+                    drive(1200)  # the probe keeps sampling on its own clock inside the stale window
+                    served = cache.get(force=True)  # worker in flight → serve-stale path
+                self.assertTrue(served["sampleStale"])
+                self.assertEqual(served["network"]["interfaces"][0]["rxBytes"], 1200,
+                                 "even a stale sample must carry advancing counters")
+
+                self.assertEqual(cache._sample["network"]["interfaces"][0]["rxBytes"], 100,
+                                 "the cached sample itself must stay untouched")
+            finally:
+                release.set()
+                if cache._worker:
+                    cache._worker.join(2)
 
 
 class ReviewRegressionTests(unittest.TestCase):

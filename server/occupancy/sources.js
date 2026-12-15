@@ -9,6 +9,7 @@ import { isValidSparkId } from "../validate.js";
 import { loadHelperTokens, saveHelperTokens } from "../secretsStore.js";
 import { HARNESS_IDS } from "./catalog.js";
 import { parseHelperUrl } from "./policy.js";
+import { normalizeAliases } from "./aliases.js";
 
 const ID_RE = /^[a-z][a-z0-9-]{0,63}$/;
 const MAX_HELPERS = 20;
@@ -74,7 +75,12 @@ function normalizeStored(raw) {
     url,
     enabled: raw.enabled !== false,
     harnesses: uniqueHarnesses(raw.harnesses),
-    routes: normalizeRoutes(raw.routes),
+    // Pi is placed by its request destination, never by a saved route. A file
+    // written by an older build must not fail unrelated edits.
+    routes: normalizeRoutes(raw.routes).filter((route) => route.harness !== "pi"),
+    // Address-to-card aliases are validated on write; a hand-edited file is
+    // validated again on read, where a bad entry is reported instead of thrown.
+    aliases: Array.isArray(raw.aliases) ? raw.aliases : null,
   };
 }
 
@@ -123,9 +129,21 @@ export function replaceHelpers(input, { sparks = [] } = {}) {
 export function removeHelper(id) {
   const current = loadHelpers({ strict: true });
   if (!current.some((helper) => helper.id === id)) throw status(404, "Helper not found");
+  const portsBySpark = new Map();
+  const addPort = (sparkId, port) => {
+    if (!sparkId || !Number.isInteger(port)) return;
+    let ports = portsBySpark.get(sparkId);
+    if (!ports) { ports = new Set(); portsBySpark.set(sparkId, ports); }
+    ports.add(port);
+  };
+  for (const helper of current) {
+    for (const route of helper.routes || []) addPort(route.sparkId, route.port);
+    for (const entry of helper.aliases?.entries || []) addPort(entry.sparkId, entry.port);
+  }
+  const sparks = [...portsBySpark.entries()].map(([sparkId, ports]) => ({ id: sparkId, llmPorts: [...ports] }));
   return replaceHelpers(
     current.filter((helper) => helper.id !== id).map((helper) => ({ ...helper })),
-    { sparks: current.flatMap((helper) => helper.routes.map((route) => ({ id: route.sparkId, llmPorts: [route.port] }))) }
+    { sparks }
   );
 }
 
@@ -137,6 +155,7 @@ function persistable(helper) {
     enabled: helper.enabled,
     harnesses: helper.harnesses,
     routes: helper.routes,
+    aliases: helper.aliases ?? null,
   };
 }
 
@@ -156,7 +175,10 @@ function normalizeReplacement(input, current, sparks) {
     const harnesses = uniqueHarnesses(raw.harnesses ?? previous?.harnesses ?? []);
     if (harnesses.length === 0) throw status(400, "Pick at least one harness");
     const routes = normalizeRoutes(raw.routes ?? [], { strict: true, harnesses, sparkIds, sparkPorts });
+    if (routes.some((route) => route.harness === "pi")) throw status(400, "Pi routes are not supported");
     const label = typeof raw.label === "string" ? raw.label.trim().slice(0, 80) : previous?.label || "";
+    const requestedAliases = Object.hasOwn(raw, "aliases") ? raw.aliases : previous?.aliases ?? null;
+    const aliases = normalizeAliases(requestedAliases, { sparks });
     return {
       id,
       label,
@@ -164,6 +186,7 @@ function normalizeReplacement(input, current, sparks) {
       enabled: raw.enabled !== false,
       harnesses,
       routes,
+      aliases,
       token: Object.prototype.hasOwnProperty.call(raw, "token") ? String(raw.token ?? "") : undefined,
     };
   });

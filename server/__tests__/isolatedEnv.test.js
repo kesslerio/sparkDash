@@ -34,5 +34,8 @@ test("isolatedConfigEnv keeps every file inside the given directory", () => {
   assert.equal(env.SPARKDASH_INFERENCE_ACTIVITY_LABELS, "");
   assert.equal(env.DELEGATION_DESK_URL, "");
   assert.equal(env.DELEGATION_DESK_TOKEN, "");
-  assert.equal(Object.keys(env).length, CONFIG_PATH_VARS.length + CONFIG_DIR_VARS.length + 4);
+  assert.equal(env.TRAINING_PROGRESS_ENABLED, "0");
+  assert.equal(env.TRAINING_PROGRESS_ROOTS, "[]");
+  assert.equal(env.TRAINING_PROGRESS_ROOTS_BY_UNIT, "{}");
+  assert.equal(Object.keys(env).length, CONFIG_PATH_VARS.length + CONFIG_DIR_VARS.length + 7);
 });
