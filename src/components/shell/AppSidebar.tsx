@@ -21,9 +21,9 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import type { AuthMode, SparkSnapshot } from "../../api/types";
 import { isWorkerSpark } from "../../api/sparkRole";
-import { ACTIVITY_ID, API_KEYS_ID, benchId, COST_ID, ENERGY_ID, idToPath, KIOSK_ID, OVERVIEW_ID, SHOWCASE_ID, STORAGE_ID, TEMPS_ID, TOKENS_ID } from "../../constants";
+import { ACTIVITY_ID, API_KEYS_ID, benchId, COST_ID, ENERGY_ID, idToPath, KIOSK_ID, LLM_SERVERS_ID, llmServerIdOf, OVERVIEW_ID, SHOWCASE_ID, STORAGE_ID, TEMPS_ID, TOKENS_ID, TRAINING_ID } from "../../constants";
 import { NAV_BENCH_TYPES, benchNavActive } from "../bench/benchCatalog";
-import { BoltIcon, ChevronDownIcon, CoinsIcon, DiskIcon, ExpandIcon, GearIcon, GithubIcon, GlobeIcon, GridIcon, KeyIcon, ListIcon, PanelLeftIcon, PlusIcon, SearchIcon, TerminalIcon, ThermometerIcon, TokensIcon, XLogoIcon } from "../ui/icons";
+import { BoltIcon, BotIcon, ChevronDownIcon, CoinsIcon, DiskIcon, ExpandIcon, GearIcon, GithubIcon, GlobeIcon, GridIcon, KeyIcon, ListIcon, PanelLeftIcon, PlusIcon, SearchIcon, TerminalIcon, ThermometerIcon, TokensIcon, XLogoIcon } from "../ui/icons";
 import { OpenAccessChip } from "../OpenAccessChip";
 import { ThemeSwitch } from "../ThemeSwitch";
 import { isThrottling, railSubLabel } from "./sparkSummary";
@@ -49,6 +49,12 @@ interface AppSidebarProps {
   onCollapse?: () => void;
   /** Show the opt-in API Keys entry (Settings → API Keys). */
   showApiKeys?: boolean;
+  /** Server-controlled training progress capability. */
+  showTraining?: boolean;
+  /** Upstream version to offer when it is newer than the running one. */
+  updateVersion?: string | null;
+  /** Reopens the update notice. */
+  onOpenUpdate?: () => void;
 }
 
 /**
@@ -184,6 +190,9 @@ export function AppSidebar({
   authMode = null,
   onCollapse,
   showApiKeys = false,
+  showTraining = false,
+  updateVersion = null,
+  onOpenUpdate,
 }: AppSidebarProps) {
   const { t } = useTranslation("shell");
   const benchLabels = useBenchLabels();
@@ -362,6 +371,15 @@ export function AppSidebar({
             <span className="rail-item__name">{t("nav.tokens")}</span>
           </a>
           <a
+            href={idToPath(LLM_SERVERS_ID)}
+            className={`rail-item ${activeId === LLM_SERVERS_ID || llmServerIdOf(activeId) ? "is-active" : ""}`}
+            onClick={inApp(() => onSelect(LLM_SERVERS_ID))}
+            aria-current={activeId === LLM_SERVERS_ID || llmServerIdOf(activeId) ? "page" : undefined}
+          >
+            <BotIcon className="h-4 w-4" />
+            <span className="rail-item__name">{t("nav.llmServers")}</span>
+          </a>
+          <a
             href={idToPath(COST_ID)}
             className={`rail-item ${activeId === COST_ID ? "is-active" : ""}`}
             onClick={inApp(() => onSelect(COST_ID))}
@@ -370,6 +388,17 @@ export function AppSidebar({
             <CoinsIcon className="h-4 w-4" />
             <span className="rail-item__name">{t("nav.cost")}</span>
           </a>
+          {showTraining ? (
+            <a
+              href={idToPath(TRAINING_ID)}
+              className={`rail-item ${activeId === TRAINING_ID ? "is-active" : ""}`}
+              onClick={inApp(() => onSelect(TRAINING_ID))}
+              aria-current={activeId === TRAINING_ID ? "page" : undefined}
+            >
+              <ListIcon className="h-4 w-4" />
+              <span className="rail-item__name">{t("nav.training")}</span>
+            </a>
+          ) : null}
           {showApiKeys ? (
             <a
               href={idToPath(API_KEYS_ID)}
@@ -415,7 +444,7 @@ export function AppSidebar({
             aria-current={activeId === STORAGE_ID ? "page" : undefined}
           >
             <DiskIcon className="h-4 w-4" />
-            <span className="rail-item__name">Storage</span>
+            <span className="rail-item__name">{t("nav.storage")}</span>
           </a>
           <a
             href={idToPath(SHOWCASE_ID)}
@@ -465,6 +494,13 @@ export function AppSidebar({
       ) : null}
 
       <div className="rail-foot">
+        {updateVersion ? (
+          <button type="button" className="rail-update" onClick={onOpenUpdate}>
+            <span className="rail-update__dot" aria-hidden />
+            <span className="rail-update__label">{t("update.available")}</span>
+            <span className="rail-update__version">v{updateVersion}</span>
+          </button>
+        ) : null}
         <div className="rail-settings">
           <nav className="rail-list">
             <button type="button" className="rail-item" onClick={onOpenSettings}>

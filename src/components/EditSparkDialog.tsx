@@ -4,6 +4,9 @@ import { useTranslation } from "react-i18next";
 import {
   deleteSpark,
   fetchSparks,
+  installSparkAttic,
+  fetchAtticInstallFlags,
+  fetchAtticInstallStatus,
   setSparkPassword,
   testSpark,
   testSparkConfig,
@@ -15,11 +18,14 @@ import { resolveSparkRole } from "../api/sparkRole";
 import { useModalPresence } from "../hooks/useModalPresence";
 import { useOverlayClose } from "../hooks/useOverlayClose";
 import { InfoIcon } from "./ui/icons";
+import { Tag } from "./ui/Tag";
 import { TestResultList } from "./TestResultList";
 import { GpuClockSection } from "./GpuClockSection";
 import { GpuPowerSection } from "./GpuPowerSection";
 import { XIcon } from "./ui/icons";
 import { MacAgentFields } from "./MacAgentFields";
+import { NasOptionsFields } from "./NasOptionsFields";
+import { hasNasOptionErrors } from "../shared/nasDefaults";
 import "../styles/dialogs.css";
 
 interface EditSparkDialogProps {
@@ -49,6 +55,25 @@ export function EditSparkDialog({
 }: EditSparkDialogProps) {
   const { t } = useTranslation("devices");
   const [config, setConfig] = useState<SparkConfig | null>(null);
+  const [atticHelpOpen, setAtticHelpOpen] = useState(false);
+  const [atticSudoPassword, setAtticSudoPassword] = useState("");
+  const [atticInstallResult, setAtticInstallResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [atticPasswordAllowed, setAtticPasswordAllowed] = useState(false);
+  const [atticInstalled, setAtticInstalled] = useState<boolean | null>(null);
+  useEffect(() => {
+    setAtticInstallResult(null);
+    setAtticInstalled(null);
+    setAtticPasswordAllowed(false);
+    if (!open || !sparkId) return;
+    let cancelled = false;
+    fetchAtticInstallStatus(sparkId).then((status) => {
+      if (!cancelled) setAtticInstalled((current) => current === true ? true : status.installed);
+    }).catch(() => {});
+    fetchAtticInstallFlags(sparkId).then((flags) => {
+      if (!cancelled) setAtticPasswordAllowed(flags.passwordAllowed && (window.isSecureContext !== false || flags.plainPasswordAllowed));
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [open, sparkId]);
   /** Snapshot of the Spark config as last fetched from the server. Used to
    *  detect form-vs-saved divergence so Test can target what the user is
    *  actually looking at (vs. the stored config the registered test route
@@ -115,6 +140,12 @@ export function EditSparkDialog({
   if (!mounted) return null;
 
   const role: SparkRole = resolveSparkRole(config ?? {});
+  const llmMonitoringEnabled = config
+    ? config.kind === "nas"
+      ? config.llmMonitoring === true
+      : config.llmMonitoring !== false
+    : false;
+  const nasInvalid = config?.kind === "nas" && hasNasOptionErrors(config.nas);
 
   const update = (patch: Partial<SparkConfig>) => {
     setConfig((prev) => (prev ? { ...prev, ...patch } : prev));
@@ -124,8 +155,15 @@ export function EditSparkDialog({
     update({
       role: next,
       workerNode: next === "worker",
-      // Leaving Worker: turn monitoring back on (worker forces it false in state).
-      llmMonitoring: next === "worker" ? false : next === "head" ? true : true,
+      // Leaving Worker: turn monitoring back on for GPU units, keep NAS off unless explicitly enabled.
+      llmMonitoring:
+        next === "worker"
+          ? false
+          : next === "head"
+            ? true
+            : config?.kind === "nas"
+              ? config.llmMonitoring === true
+              : true,
     });
   };
 
@@ -199,15 +237,19 @@ export function EditSparkDialog({
         (config.kind ?? "spark") !== (savedConfig.kind ?? "spark") ||
         (config.platform ?? "linux") !== (savedConfig.platform ?? "linux") ||
         config.role !== savedConfig.role ||
-        Boolean(config.llmMonitoring) !== Boolean(savedConfig.llmMonitoring) ||
+        llmMonitoringEnabled !==
+          (savedConfig.kind === "nas" ? savedConfig.llmMonitoring === true : savedConfig.llmMonitoring !== false) ||
         Boolean(config.comfyMonitoring) !== Boolean(savedConfig.comfyMonitoring) ||
         Boolean(config.hermesMonitoring) !== Boolean(savedConfig.hermesMonitoring) ||
         Boolean(config.tailscaleMonitoring) !== Boolean(savedConfig.tailscaleMonitoring) ||
+        Boolean(config.atticMonitoring) !== Boolean(savedConfig.atticMonitoring) ||
         (config.comfyPort ?? 8188) !== (savedConfig.comfyPort ?? 8188);
 
       const result = formDirty
         ? await testSparkConfig({
             ...config,
+            isLocal: config.kind === "nas" ? false : config.isLocal,
+            llmMonitoring: llmMonitoringEnabled,
             ssh: {
               ...config.ssh,
               host: config.ssh.host || config.lanIp,
@@ -227,7 +269,7 @@ export function EditSparkDialog({
   };
 
   const handleSave = async () => {
-    if (!config) return;
+    if (!config || nasInvalid) return;
     if (!config.isLocal && config.ssh.auth === "pass" && (!config.ssh.hasPassword || sshTargetChanged) && !password) {
       setError("passwordRequiredError");
       return;
@@ -247,21 +289,23 @@ export function EditSparkDialog({
         lanIp: config.lanIp,
         cx7Ip: config.cx7Ip,
         macAddress: config.macAddress || null,
-        isLocal: config.isLocal,
+        isLocal: config.kind === "nas" ? false : config.isLocal,
         role,
         workerNode: role === "worker",
         workerLabel: role === "worker" ? (config.workerLabel?.trim() || null) : null,
         workerHeadId: role === "worker" ? (config.workerHeadId?.trim() || null) : null,
         llmMonitoring:
-          role === "worker" ? false : role === "head" ? true : config.llmMonitoring !== false,
+          role === "worker" ? false : role === "head" ? true : llmMonitoringEnabled,
         comfyMonitoring: Boolean(config.comfyMonitoring),
         agent: config.kind === "mac" ? config.agent ?? null : null,
+        nas: config.kind === "nas" ? config.nas ?? null : null,
         comfyPort: (() => {
           const n = Number(config.comfyPort);
           return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 8188;
         })(),
         hermesMonitoring: Boolean(config.hermesMonitoring),
         tailscaleMonitoring: Boolean(config.tailscaleMonitoring),
+        atticMonitoring: Boolean(config.atticMonitoring),
         ssh: {
           host: config.ssh.host || config.lanIp,
           user: config.ssh.user,
@@ -279,13 +323,37 @@ export function EditSparkDialog({
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      setAtticSudoPassword("");
+      setSaving(false);
+    }
+  };
+
+  const handleAtticInstall = async () => {
+    if (!config || !confirm(t("edit.atticInstallConfirm", { name: savedConfig?.name ?? config.name }))) return;
+    setSaving(true);
+    setError(null);
+    try {
+      setAtticInstallResult(null);
+      if (!savedConfig?.atticMonitoring) {
+        const updated = await updateSpark(config.id, { atticMonitoring: true });
+        setSavedConfig(updated.spark);
+        onSaved();
+      }
+      await installSparkAttic(config.id, atticSudoPassword || undefined);
+      setAtticInstalled(true);
+      setAtticInstallResult({ ok: true, message: t("edit.atticInstallSuccess") });
+      onSaved();
+    } catch (err) {
+      setAtticInstallResult({ ok: false, message: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setAtticSudoPassword("");
       setSaving(false);
     }
   };
 
   const handleDelete = async () => {
     if (!config) return;
-    if (!confirm(t("edit.removeConfirm", { device: config.kind === "host" ? t("deviceLabels.hostNoun") : t("deviceLabels.sparkNoun"), name: config.name }))) return;
+    if (!confirm(t("edit.removeConfirm", { device: config.kind === "host" ? t("deviceLabels.hostNoun") : config.kind === "nas" ? t("deviceLabels.nasNoun") : t("deviceLabels.sparkNoun"), name: config.name }))) return;
     setSaving(true);
     setError(null);
     try {
@@ -312,7 +380,7 @@ export function EditSparkDialog({
       >
         <div className="modal-sheet__header">
           <h2 className="modal-sheet__title" id="edit-spark-title">
-            {config?.kind === "host" ? t("deviceLabels.editHost") : t("deviceLabels.editSpark")}
+            {config?.kind === "host" ? t("deviceLabels.editHost") : config?.kind === "nas" ? t("deviceLabels.editNas") : t("deviceLabels.editSpark")}
           </h2>
           <button type="button" className="modal-sheet__close" onClick={onClose} aria-label={t("actions.close")}>
             <XIcon className="h-4 w-4" />
@@ -331,7 +399,13 @@ export function EditSparkDialog({
                   onChange={(e) => update(unitTypePatch(e.target.value as UnitType, config))}
                 >
                   {UNIT_TYPE_OPTIONS.map((o) => (
-                    <option key={o.value} value={o.value}>{o.value === "spark" ? t("unitTypes.spark") : o.value === "host" ? t("unitTypes.host") : t("unitTypes.windows")}</option>
+                    <option key={o.value} value={o.value}>
+                      {o.value === "spark" ? t("unitTypes.spark")
+                        : o.value === "host" ? t("unitTypes.host")
+                        : o.value === "windows" ? t("unitTypes.windows")
+                        : o.value === "mac" ? t("unitTypes.mac")
+                        : t("unitTypes.nas")}
+                    </option>
                   ))}
                 </select>
               </div>
@@ -356,7 +430,15 @@ export function EditSparkDialog({
                 <input
                   type="text"
                   value={config.lanIp}
-                  onChange={(e) => update({ lanIp: e.target.value })}
+                  onChange={(e) => {
+                    const lanIp = e.target.value;
+                    // The SSH host follows the LAN IP unless it was set to something else on purpose.
+                    setConfig((prev) =>
+                      prev
+                        ? { ...prev, lanIp, ssh: { ...prev.ssh, host: prev.ssh.host === prev.lanIp ? lanIp : prev.ssh.host } }
+                        : prev
+                    );
+                  }}
                 />
                 {config.isLocal && !config.lanIp && (
                   <p className="field-hint">
@@ -372,7 +454,16 @@ export function EditSparkDialog({
                 <MacAgentFields agent={config.agent} onChange={(agent) => update({ agent })} />
               )}
 
-              {config.kind !== "host" && config.kind !== "mac" && (
+              {config.kind === "nas" && (
+                <NasOptionsFields
+                  nas={config.nas}
+                  disabled={saving}
+                  onChange={(nas) => update({ nas })}
+                  idPrefix="edit-nas"
+                />
+              )}
+
+              {config.kind === "spark" && (
                 <div>
                   <label className="field-label">{t("fields.cx7")}</label>
                   <input
@@ -406,7 +497,7 @@ export function EditSparkDialog({
               </div>
               )}
 
-              {config.platform !== "windows" && (
+              {config.platform !== "windows" && config.kind !== "nas" && (
                 <label className="check-row">
                   <input
                     type="checkbox"
@@ -442,9 +533,8 @@ export function EditSparkDialog({
                 <label className="check-row">
                   <input
                     type="checkbox"
-                    checked={config.llmMonitoring !== false}
+                    checked={llmMonitoringEnabled}
                     onChange={(e) => update({ llmMonitoring: e.target.checked })}
-                    
                   />
                   <span>{t("edit.llmMonitoring")}</span>
                   <span
@@ -554,6 +644,42 @@ export function EditSparkDialog({
                     </span>
                   </label>
                 </div>
+
+                {config.kind !== "host" && config.kind !== "mac" && config.kind !== "nas" && config.platform !== "darwin" && (
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted">
+                    <label className="flex min-w-0 items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(config.atticMonitoring)}
+                        onChange={(e) => { setAtticInstallResult(null); update({ atticMonitoring: e.target.checked }); }}
+                      />
+                      <span>{t("edit.displayCarveout")}</span>
+                    </label>
+                    {atticInstalled === true && <Tag tone="good">{t("edit.atticInstalled")}</Tag>}
+                    <button
+                      type="button"
+                      className="inline-flex shrink-0 text-muted hover:text-text"
+                      aria-label={t("edit.displayCarveoutHelp")}
+                      aria-expanded={atticHelpOpen}
+                      aria-controls="attic-monitoring-help"
+                      onClick={() => setAtticHelpOpen((open) => !open)}
+                    >
+                      <InfoIcon className="h-3.5 w-3.5" />
+                    </button>
+                    {atticHelpOpen && <p id="attic-monitoring-help" className="field-hint w-full">{t("edit.displayCarveoutHelp")}</p>}
+                    {config.atticMonitoring && (
+                      <div className="w-full space-y-2">
+                        <p className="field-hint">{t("edit.atticInstallHint")}</p>
+                        {atticPasswordAllowed ? <>
+                          <label className="field-label" htmlFor="attic-sudo-password">{t("edit.atticSudoPassword")}</label>
+                          <input id="attic-sudo-password" className="field-input" type="password" autoComplete="off" value={atticSudoPassword} onChange={(e) => setAtticSudoPassword(e.target.value)} disabled={saving} />
+                        </> : <p className="field-hint">{t("edit.atticPasswordUnavailable")}</p>}
+                      </div>
+                    )}
+                    <button type="button" className="btn" disabled={saving || !config.atticMonitoring} onClick={() => void handleAtticInstall()}>{saving ? t("edit.atticInstalling") : t("edit.atticInstall")}</button>
+                    {atticInstallResult && <div className={`w-full ${atticInstallResult.ok ? "modal-sheet__success" : "modal-sheet__error"}`} role={atticInstallResult.ok ? "status" : "alert"}>{atticInstallResult.message}</div>}
+                  </div>
+                )}
                 </>
               )}
 
@@ -687,7 +813,7 @@ export function EditSparkDialog({
                 </>
               )}
 
-              {sparkId && config.kind !== "host" && config.platform !== "windows" && config.platform !== "darwin" && (
+              {sparkId && config.kind !== "host" && config.kind !== "nas" && config.platform !== "windows" && config.platform !== "darwin" && (
                 <GpuClockSection sparkId={sparkId} />
               )}
               {sparkId && config.kind === "host" && config.platform !== "windows" && config.platform !== "darwin" && (
@@ -731,7 +857,7 @@ export function EditSparkDialog({
             <button
               type="button"
               onClick={handleSave}
-              disabled={saving || loading || !config?.name || (!config?.isLocal && !config?.lanIp) || needsPassword}
+              disabled={saving || loading || !config?.name || (!config?.isLocal && !config?.lanIp) || needsPassword || nasInvalid}
               className="btn btn--primary"
             >
               {saving ? t("actions.saving") : t("actions.save")}

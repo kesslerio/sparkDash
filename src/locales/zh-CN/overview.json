@@ -201,12 +201,19 @@
     "notMeasuredLive": "无实时采样",
     "completedPrefillHelp": "完成窗口内的 Token 数除以预填充秒数；并非持续的实时吞吐。",
     "effectiveIncludesCached": "含缓存 Token",
+    "completedPrefillSplit": "已计算，不含缓存",
+    "picoNoCountersHelp": "此 Pico 前端不发布任何计数器。请将 dsfront 更新到提供 /metrics 的版本，或在设置中开启“对流采样无指标引擎”。",
     "gpuLoad": "负载",
     "gpuTemperature": "温度",
     "gpuPowerShort": "功耗",
     "workerHeadCompletedDecode": " · {{value}} 已完成",
     "workerHeadCompletedPrefill": " · {{value}} 预填充，含缓存",
-    "completedDecodeRate": "{{value}} tok/s · 已完成"
+    "completedDecodeRate": "{{value}} tok/s · 已完成",
+    "macPower": "{{gpu}} W · 系统 {{system}} W",
+    "cacheChip": "{{active}}% 活跃 · {{kept}}% 保留",
+    "cacheChipTitle": "共享池 {{capacity}} 个位置，每请求 {{context}} 个位置，{{streams}} 路并发；快照存储 {{store}}",
+    "cacheStoreBytes": "{{held}} / {{budget}} 字节",
+    "cacheStoreUnreported": "未报告"
   },
   "launcher": {
     "modelsUnavailable": "模型不可用",
@@ -267,7 +274,15 @@
   },
   "health": {
     "findings": "健康发现",
-    "more": "+{{count}} 更多"
+    "more": "+{{count}} 更多",
+    "warning": "警告",
+    "critical": "严重",
+    "thermal": {
+      "warningTitle": "GPU 温度过高",
+      "criticalTitle": "GPU 温度接近关机阈值",
+      "detail": "当前 {{current}}°C（警告阈值 {{warning}}°C，严重阈值 {{critical}}°C）。",
+      "hint": "请检查机箱风道和室温，确认通风口没有堵塞。如果温度继续上升，请降低功耗上限或减轻负载。"
+    }
   },
   "kpis": {
     "fleetDecode": "集群解码",
@@ -294,12 +309,14 @@
     "kwhPer24Hours": "kWh / 24 小时",
     "estimatedCoverage": "估算值，非电表读数 · 24 小时覆盖率 {{coverage}}%",
     "hourlyWattsAria": "过去 24 小时的每小时估算功率，空白表示缺口",
-    "noCompleteCoverage": "没有完整覆盖",
+    "noCompleteCoverage": "没有任何机器上报",
+    "reportingOf": "{{fresh}}/{{total}} 台上报",
     "hoursAgo": "{{count}} 小时前",
     "now": "现在",
     "current": "当前",
     "days": "{{count}} 天",
-    "efficiency": "效率",
+    "efficiency": "能耗强度",
+    "lowerIsBetter": "越低越好",
     "hours": "{{count}} 小时",
     "partialHelpWall": "能耗按电表测量；没有读数的设备由估算补齐。{{stale}}设备离线、不可达或未上报功耗时，该时段的集群总量无法测量，因此 24 小时覆盖率会下降。设备再次上报后会自行恢复。",
     "wallMetered": "电表读数",
@@ -364,5 +381,32 @@
     "cancel": "取消",
     "failedRetry": "重启失败 — 重试",
     "sparkDash": "重启 sparkDash"
+  },
+  "nas": {
+    "arrayHealthy": "阵列正常",
+    "arrayDegraded": "阵列降级",
+    "arrayRebuilding": "重建中 {{percent}}%",
+    "arrayResyncing": "同步中 {{percent}}%",
+    "arrayScrubbing": "校验中 {{percent}}%",
+    "arrayReshaping": "重构中 {{percent}}%",
+    "arraySyncing": "同步中 {{percent}}%",
+    "arrayRebuildingState": "重建中 · {{state}}",
+    "arrayResyncingState": "同步中 · {{state}}",
+    "arrayScrubbingState": "校验中 · {{state}}",
+    "arrayReshapingState": "重构中 · {{state}}",
+    "arraySyncingState": "同步中 · {{state}}",
+    "syncPending": "等待中",
+    "syncUnknown": "未知",
+    "drivesSummary": "{{count}} 块硬盘 · 最高 {{temp}}",
+    "drivesCountOnly": "{{count}} 块硬盘",
+    "upsOnMainsCharge": "市电 · {{charge}}%",
+    "upsOnMains": "市电供电",
+    "upsOnBatteryCharge": "电池供电 · {{charge}}%",
+    "upsOnBattery": "电池供电",
+    "upsLowBatteryCharge": "电池电量低 · {{charge}}%",
+    "upsLowBattery": "电池电量低",
+    "upsOffline": "UPS 输出关闭",
+    "upsBypass": "旁路供电 — 无电池保护",
+    "upsUnknown": "未知"
   }
 }

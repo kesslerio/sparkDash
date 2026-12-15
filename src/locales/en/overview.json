@@ -201,12 +201,19 @@
     "notMeasuredLive": "no live sample",
     "completedPrefillHelp": "Completion-window tokens divided by prefill seconds; not continuous live throughput.",
     "effectiveIncludesCached": "incl. cached tokens",
+    "completedPrefillSplit": "computed, cached excluded",
+    "picoNoCountersHelp": "This Pico front end publishes no counters. Update dsfront to a build that serves /metrics, or turn on Settings → Stream-sample engines without gauges.",
     "gpuLoad": "Load",
     "gpuTemperature": "Temp",
     "gpuPowerShort": "Power",
     "workerHeadCompletedDecode": " · {{value}} completed",
     "workerHeadCompletedPrefill": " · {{value}} prefill, incl. cached",
-    "completedDecodeRate": "{{value}} tok/s · completed"
+    "completedDecodeRate": "{{value}} tok/s · completed",
+    "macPower": "{{gpu}} W · sys {{system}} W",
+    "cacheChip": "{{active}}% active · {{kept}}% kept",
+    "cacheChipTitle": "Shared pool {{capacity}} positions, {{context}} per request, {{streams}} streams; snapshot store {{store}}",
+    "cacheStoreBytes": "{{held}} of {{budget}} bytes",
+    "cacheStoreUnreported": "not reported"
   },
   "launcher": {
     "modelsUnavailable": "Models unavailable",
@@ -267,7 +274,15 @@
   },
   "health": {
     "findings": "Health findings",
-    "more": "+{{count}} more"
+    "more": "+{{count}} more",
+    "warning": "Warning",
+    "critical": "Critical",
+    "thermal": {
+      "warningTitle": "GPU is running hot",
+      "criticalTitle": "GPU is close to its shutdown temperature",
+      "detail": "{{current}}°C (warns at {{warning}}°C, critical at {{critical}}°C).",
+      "hint": "Check airflow and the room temperature, and that nothing blocks the vents. Lower the power limit or the load if it keeps climbing."
+    }
   },
   "kpis": {
     "fleetDecode": "Fleet decode",
@@ -294,12 +309,14 @@
     "kwhPer24Hours": "kWh / 24 h",
     "estimatedCoverage": "Estimated, not wall-metered · 24h coverage {{coverage}}%",
     "hourlyWattsAria": "Hourly estimated watts for the last 24 hours, with gaps shown empty",
-    "noCompleteCoverage": "No complete coverage",
+    "noCompleteCoverage": "No machine reported",
+    "reportingOf": "{{fresh}}/{{total}} reporting",
     "hoursAgo": "{{count}}h ago",
     "now": "now",
     "current": "Current",
     "days": "{{count}} days",
-    "efficiency": "Efficiency",
+    "efficiency": "Energy intensity",
+    "lowerIsBetter": "lower is better",
     "hours": "{{count}}h",
     "partialHelpWall": "Energy is measured at the wall; nodes without a reading are filled from the estimate. {{stale}}A node that is offline, unreachable or not reporting power stops the fleet total from being measured for that time, so 24h coverage drops. It recovers by itself once the node reports again.",
     "wallMetered": "Wall-metered",
@@ -364,5 +381,32 @@
     "cancel": "Cancel",
     "failedRetry": "Restart failed — retry",
     "sparkDash": "Restart sparkDash"
+  },
+  "nas": {
+    "arrayHealthy": "Healthy",
+    "arrayDegraded": "Degraded",
+    "arrayRebuilding": "Rebuilding {{percent}}%",
+    "arrayResyncing": "Resyncing {{percent}}%",
+    "arrayScrubbing": "Scrubbing {{percent}}%",
+    "arrayReshaping": "Reshaping {{percent}}%",
+    "arraySyncing": "Syncing {{percent}}%",
+    "arrayRebuildingState": "Rebuilding · {{state}}",
+    "arrayResyncingState": "Resyncing · {{state}}",
+    "arrayScrubbingState": "Scrubbing · {{state}}",
+    "arrayReshapingState": "Reshaping · {{state}}",
+    "arraySyncingState": "Syncing · {{state}}",
+    "syncPending": "Pending",
+    "syncUnknown": "Unknown",
+    "drivesSummary": "{{count}} drives · hottest {{temp}}",
+    "drivesCountOnly": "{{count}} drives",
+    "upsOnMainsCharge": "On mains · {{charge}}%",
+    "upsOnMains": "On mains",
+    "upsOnBatteryCharge": "On battery · {{charge}}%",
+    "upsOnBattery": "On battery",
+    "upsLowBatteryCharge": "Low battery · {{charge}}%",
+    "upsLowBattery": "Low battery",
+    "upsOffline": "UPS output off",
+    "upsBypass": "On bypass — no battery protection",
+    "upsUnknown": "Unknown"
   }
 }

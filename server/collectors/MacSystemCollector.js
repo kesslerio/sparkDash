@@ -1,5 +1,9 @@
-import { SystemCollector, tagCollectionResult } from "./SystemCollector.js";
+import { readFile } from "node:fs/promises";
+import { SystemCollector, tagCollectionResult, parseMacGpuMemory, macGpuUsedMB } from "./SystemCollector.js";
 import { sshExec } from "./ssh.js";
+import { macMemoryFromOutput, macMemoryPressure } from "./macMemory.js";
+
+const macTempProbeUrl = new URL("./macTempProbe.py", import.meta.url);
 
 /**
  * MacSystemCollector — hardware metrics for an Apple Silicon Mac (unit kind
@@ -14,6 +18,14 @@ import { sshExec } from "./ssh.js";
 
 const SNAPSHOT_TTL_MS = 1500;
 const POWERMETRICS_BACKOFF_MS = 5 * 60 * 1000;
+// A full HID sensor pass costs ~0.1 s of remote CPU (tens of sensors, one kernel
+// round trip each), so temperature is read on its own slower cadence, not every poll.
+const MACTEMP_TTL_MS = 3000;
+const MACTEMP_BACKOFF_MS = 60 * 1000;
+// Same plausibility band the probe applies. A reading outside it is a broken
+// sensor, not a cold or hot Mac, so it must not reach the UI as a number.
+const MACTEMP_PLAUSIBLE_MIN = 0;
+const MACTEMP_PLAUSIBLE_MAX = 150;
 const MB = 1024 * 1024;
 
 const SECTION = "__SPARKDASH_SECTION__";
@@ -21,19 +33,29 @@ const SECTION = "__SPARKDASH_SECTION__";
 /** Shell snippet run on the Mac; each section is prefixed with a sentinel line. */
 const SNAPSHOT_CMD = [
   `echo ${SECTION}sysctl`,
-  "sysctl hw.memsize hw.pagesize vm.swapusage kern.boottime 2>/dev/null",
+  "sysctl hw.memsize hw.pagesize vm.swapusage kern.boottime vm.page_pageable_internal_count vm.page_pageable_external_count vm.page_free_count vm.page_wired_count vm.page_purgeable_count kern.memorystatus_vm_pressure_level 2>/dev/null",
   `echo ${SECTION}vm_stat`,
   "vm_stat 2>/dev/null",
   `echo ${SECTION}top`,
   "top -l 1 -n 0 -s 0 2>/dev/null | grep -E '^CPU usage'",
   `echo ${SECTION}df`,
-  "df -k / /System/Volumes/Data 2>/dev/null",
+  "df -k 2>/dev/null",
+  `echo ${SECTION}ioreg`,
+  "/usr/sbin/ioreg -r -c IOBlockStorageDriver -k Statistics -l 2>/dev/null | grep -E '(\\+-o |\"BSD Name\"|\"Statistics\")' || true",
+  `echo ${SECTION}gpu_memory`,
+  "/usr/sbin/ioreg -r -d 1 -w 0 -c IOAccelerator 2>/dev/null | grep -o '\"In use system memory\"=[0-9]*' || true",
   `echo ${SECTION}netstat`,
   "IF=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}'); [ -n \"$IF\" ] && netstat -ib -I \"$IF\" 2>/dev/null; [ -n \"$IF\" ] && echo \"ip $(ipconfig getifaddr \"$IF\" 2>/dev/null)\"",
 ].join("; ");
 
 const POWERMETRICS_CMD =
   "sudo -n powermetrics -n 1 -i 500 --samplers gpu_power,cpu_power,thermal 2>/dev/null";
+
+// The probe source travels on stdin (never argv), same seam as the training
+// progress probe. `command -v` keeps a Mac without python3 a quiet "unavailable"
+// instead of a shell error on every poll.
+const MACTEMP_CMD =
+  "if command -v python3 >/dev/null 2>&1; then python3 -I -S -; else printf '%s' 'SPARKDASH_PYTHON3_UNAVAILABLE'; fi";
 
 /** Split sentinel-delimited output into { name: text }. */
 export function splitSections(output) {
@@ -107,20 +129,21 @@ export function parseVmStat(text) {
  * File-backed cache counts as available. Metal wires GPU allocations (MLX
  * weights, KV cache) while they are in use, but an idle MLX server's model can
  * be un-wired back into ordinary anonymous memory without being freed, so
- * wired alone is not "memory in use". `gpuUsed` is the currently wired share.
+ * wired alone is not "memory in use". Wired also holds the kernel's pages, so it
+ * is not the GPU's share either: the pool is returned unsplit (`gpuUsed` 0) and
+ * the collector fills the share from the GPU driver's own figure.
  */
-export function unifiedMemoryFromVmStat(vm, memsizeBytes) {
+export function unifiedMemoryFromVmStat(vm, memsizeBytes, pressureLevel) {
   const toMB = (count) => Math.round((count * vm.pageSize) / MB);
   const total = Math.round((Number(memsizeBytes) || 0) / MB);
   // Older vm_stat builds without an "Anonymous pages" line: fall back to active.
   const appPages = vm.anonymous > 0 ? Math.max(0, vm.anonymous - vm.purgeable) : vm.active;
-  const gpuUsed = toMB(vm.wired);
-  const cpuUsed = toMB(appPages + vm.compressed);
-  const used = Math.min(total || Infinity, gpuUsed + cpuUsed);
+  const used = Math.min(total || Infinity, toMB(vm.wired + appPages + vm.compressed));
   const available = Math.max(0, total - used);
   const percentage = total > 0 ? Math.round((used / total) * 100) : 0;
-  const oomRisk = percentage > 85 ? "high" : percentage > 60 ? "medium" : "low";
-  return { total, gpuUsed, cpuUsed, used, available, percentage, oomRisk };
+  const memoryPressure = macMemoryPressure(pressureLevel);
+  const oomRisk = ({ normal: "low", warning: "medium", critical: "high" })[memoryPressure] ?? null;
+  return { total, gpuUsed: 0, cpuUsed: used, used, available, percentage, oomRisk, memoryPressure };
 }
 
 /** CPU usage percentage from top's "CPU usage: 2.0% user, 6.25% sys, 91.74% idle". */
@@ -130,23 +153,32 @@ export function parseTopCpu(text) {
   return Math.max(0, Math.min(100, Math.round(100 - parseFloat(m[1]))));
 }
 
-/** Disks (MB, like SystemCollector) from `df -k`; the sealed system volume is skipped in favour of the data volume. */
+/** Disks (MB, like SystemCollector) from `df -k`; includes `/System/Volumes/Data` and mounted `/Volumes/*` external drives. */
 export function parseDf(text, disabledDevices = []) {
   const disks = [];
+  const seenData = String(text || "").includes("/System/Volumes/Data");
   for (const line of String(text || "").split("\n").slice(1)) {
     const parts = line.trim().split(/\s+/);
     if (parts.length < 6) continue;
     const mount = parts.slice(8).join(" ") || parts[parts.length - 1];
     const [fsys, size, used, avail, pct] = parts;
     if (!mount.startsWith("/")) continue;
-    if (mount === "/" && String(text).includes("/System/Volumes/Data")) continue;
+    if (mount === "/" && seenData) continue;
+    const isDataOrRoot = mount === "/" || mount === "/System/Volumes/Data";
+    const isExternalVolume =
+      mount.startsWith("/Volumes/") &&
+      mount !== "/Volumes/Recovery" &&
+      !mount.startsWith("/Volumes/.");
+    if (!isDataOrRoot && !isExternalVolume) continue;
+    const total = Math.round((parseInt(size, 10) || 0) / 1024);
+    if (total <= 0 || fsys === "devfs") continue;
     const device = fsys.split("/").pop() || fsys;
     disks.push({
       device,
       label: mount,
-      used: Math.round(parseInt(used, 10) / 1024),
-      total: Math.round(parseInt(size, 10) / 1024),
-      available: Math.round(parseInt(avail, 10) / 1024),
+      used: Math.round((parseInt(used, 10) || 0) / 1024),
+      total,
+      available: Math.round((parseInt(avail, 10) || 0) / 1024),
       percentage: parseInt(pct, 10) || 0,
       readSpeed: 0,
       writeSpeed: 0,
@@ -154,6 +186,58 @@ export function parseDf(text, disabledDevices = []) {
     });
   }
   return disks;
+}
+
+/**
+ * Parse per-device { readBytes, writeBytes } from `ioreg -r -c IOBlockStorageDriver -k Statistics -l`.
+ *
+ * ioreg prints one `+-o <name> <class ...>` line per node, then that node's
+ * properties, then its children; the `+-o` column encodes depth. Scoping every
+ * property to the node it appears under keeps the APFS container Statistics
+ * sandwiched between them from bleeding into the synthetic media (diskN) and
+ * volumes (diskNsM) nested inside the physical tree: a device reports its own
+ * counters, and only a whole-disk IOMedia directly under an IOBlockStorageDriver
+ * falls back to the driver's raw counters.
+ */
+export function parseIoregDiskBytes(text) {
+  const byDev = new Map();
+  // Open nodes as [+-o column, is IOBlockStorageDriver, BSD Name, stats]; when a
+  // node closes, whatever remains on the stack is its parent.
+  const stack = [];
+  const close = (frame) => {
+    const bsd = frame[2];
+    const stats = frame[3];
+    if (!bsd) return;
+    if (stats !== null) {
+      byDev.set(bsd, stats);
+      return;
+    }
+    const parent = stack.length > 0 ? stack[stack.length - 1] : null;
+    if (parent && parent[1] && parent[3] !== null && /^disk\d+$/.test(bsd)) {
+      byDev.set(bsd, parent[3]);
+    }
+  };
+  for (const line of String(text || "").split("\n")) {
+    if (line.includes("+-o ")) {
+      const col = line.indexOf("+-o");
+      while (stack.length > 0 && stack[stack.length - 1][0] >= col) close(stack.pop());
+      stack.push([col, line.includes("<class IOBlockStorageDriver,"), null, null]);
+      continue;
+    }
+    if (stack.length === 0) continue;
+    if (line.includes('"Statistics" =')) {
+      const rb = line.match(/"Bytes(?: read from block device| \(Read\))"=(\d+)/);
+      const wb = line.match(/"Bytes(?: written to block device| \(Write\))"=(\d+)/);
+      if (rb && wb) {
+        stack[stack.length - 1][3] = { readBytes: parseInt(rb[1], 10), writeBytes: parseInt(wb[1], 10) };
+      }
+      continue;
+    }
+    const m = line.match(/"BSD Name" = "([^"]+)"/);
+    if (m) stack[stack.length - 1][2] = m[1];
+  }
+  while (stack.length > 0) close(stack.pop());
+  return byDev;
 }
 
 /** Byte counters for the link-level row of `netstat -ib -I <iface>`. */
@@ -207,6 +291,40 @@ export function macGpuAvailability({ powermetrics, temperature, usage, powerDraw
   };
 }
 
+/**
+ * The probe's JSON, or null when there is nothing trustworthy to report.
+ * A missing python3, a crash, an implausible reading and "no sensors" all
+ * collapse to null so the UI keeps showing unavailable rather than a zero.
+ */
+export function parseMacTemps(text) {
+  const trimmed = String(text ?? "").trim();
+  if (!trimmed || trimmed === "SPARKDASH_PYTHON3_UNAVAILABLE") return null;
+  let doc;
+  try {
+    doc = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (!doc || doc.ok !== true) return null;
+  const finite = (entry) =>
+    entry &&
+    Number.isFinite(entry.celsius) &&
+    entry.celsius > MACTEMP_PLAUSIBLE_MIN &&
+    entry.celsius < MACTEMP_PLAUSIBLE_MAX
+      ? {
+          celsius: entry.celsius,
+          sensors: Number.isFinite(entry.sensors) ? entry.sensors : null,
+          // Which sensor group answered, in the vocabulary CpuMetrics already
+          // documents ("smc", "powermetrics"). Dropped when the probe omits it.
+          source: typeof entry.source === "string" && entry.source ? entry.source : null,
+        }
+      : null;
+  const cpu = finite(doc.cpu);
+  const gpu = finite(doc.gpu);
+  if (!cpu && !gpu) return null;
+  return { cpu, gpu };
+}
+
 export class MacSystemCollector extends SystemCollector {
   /**
    * @param {object} spark
@@ -221,16 +339,29 @@ export class MacSystemCollector extends SystemCollector {
     this._lastNet = null;
     this._lastPower = null;
     this._powermetricsBlockedUntil = 0;
+    /** @type {{ at: number, data: { cpu: object | null, gpu: object | null } } | null} */
+    this._tempCache = null;
+    /** @type {Promise<{ cpu: object | null, gpu: object | null } | null>} */
+    this._tempInflight = null;
+    this._lastTemp = null;
+    this._tempBlockedUntil = 0;
   }
 
   _defaultGpu() {
     return { ...super._defaultGpu(), temperature: null, unavailable: [
-      { metric: "gpu.temperature", reason: "temperature is not reported by this Mac" },
+      // powermetrics prints no die temperature on Apple Silicon, so the only source
+      // is the AppleSMC Tg* sensors. This entry only survives when that probe
+      // failed; collectGpu drops it once a reading exists.
+      { metric: "gpu.temperature", reason: "AppleSMC Tg* sensors unreadable on this Mac (temperature probe failed or unavailable)" },
     ] };
   }
 
   _defaultCpu() {
     return { ...super._defaultCpu(), temperature: null, usageAvailable: false };
+  }
+
+  _defaultUnifiedMemory() {
+    return { ...super._defaultUnifiedMemory(), memoryPressure: "unknown", oomRisk: null };
   }
 
   /** One batched SSH read shared by every collector call inside the TTL. */
@@ -274,30 +405,87 @@ export class MacSystemCollector extends SystemCollector {
     }
   }
 
+  /**
+   * SoC die and SSD temperatures from the HID thermal services (IOHIDEventSystemClient).
+   * Unprivileged, but a full pass costs the remote ~0.1 s of CPU, so results are
+   * cached for MACTEMP_TTL_MS and a failure backs off rather than being retried
+   * on every poll.
+   * @returns {Promise<{ cpu: object | null, gpu: object | null } | null>}
+   */
+  async _temps() {
+    const now = Date.now();
+    if (this._tempCache && now - this._tempCache.at < MACTEMP_TTL_MS) return this._tempCache.data;
+    if (now < this._tempBlockedUntil) return this._lastTemp;
+    if (this._tempInflight) return this._tempInflight;
+    this._tempInflight = this._readTemps()
+      .then((data) => {
+        if (!data) {
+          // Probe missing, python3 absent, or nothing plausible read: stop asking.
+          this._tempBlockedUntil = Date.now() + MACTEMP_BACKOFF_MS;
+          this._lastTemp = null;
+          return null;
+        }
+        this._tempCache = { at: Date.now(), data };
+        this._lastTemp = data;
+        return data;
+      })
+      .catch(() => {
+        this._tempBlockedUntil = Date.now() + MACTEMP_BACKOFF_MS;
+        this._lastTemp = null;
+        return null;
+      })
+      .finally(() => {
+        this._tempInflight = null;
+      });
+    return this._tempInflight;
+  }
+
+  async _readTemps() {
+    const source = await readFile(macTempProbeUrl, "utf8");
+    const out = await this._sshExec(this.spark, MACTEMP_CMD, {
+      input: source,
+      timeoutMs: 8000,
+      maxBuffer: 256 * 1024,
+    });
+    return parseMacTemps(out);
+  }
+
   async _unified(snap) {
     snap = snap ?? (await this._snapshot());
     const sys = parseSysctl(snap.sysctl);
-    return unifiedMemoryFromVmStat(parseVmStat(snap.vm_stat), sys["hw.memsize"]);
+    const mem = unifiedMemoryFromVmStat(parseVmStat(snap.vm_stat), sys["hw.memsize"], sys["kern.memorystatus_vm_pressure_level"]);
+    const native = macMemoryFromOutput(`${snap.sysctl}\n${snap.vm_stat}`);
+    const used = native.used ?? mem.used;
+    const gpuUsed = macGpuUsedMB({ gpuInUseBytes: parseMacGpuMemory(snap.gpu_memory) }, used) ?? 0;
+    return { ...mem, ...native, gpuUsed, cpuUsed: used - gpuUsed };
   }
 
   async collectGpu() {
     try {
-      const [power, mem] = await Promise.all([this._powermetrics(), this._unified()]);
+      const [power, mem, temps] = await Promise.all([this._powermetrics(), this._unified(), this._temps()]);
       const base = this._defaultGpu();
+      // powermetrics prints no die temperature on Apple Silicon; the GPU's thermal
+      // sensors are AppleSMC Tg* keys, readable unprivileged. When the probe is
+      // unavailable the field stays null and `gpuUnavailable` is what the UI shows.
+      const gpuTemperature = temps?.gpu?.celsius ?? null;
+      const gpuUnavailable = gpuTemperature == null ? base.unavailable : [];
       if (!power) {
         return tagCollectionResult({
           ...base,
+          unavailable: gpuUnavailable,
+          temperature: gpuTemperature,
           usage: null,
           power: { draw: null, limit: 0, systemDraw: null },
           vram: { used: mem.used, total: mem.total, percentage: mem.percentage, available: mem.available },
           powermetricsAvailable: false,
-          metricAvailability: macGpuAvailability({ powermetrics: false, temperature: null }),
+          metricAvailability: macGpuAvailability({ powermetrics: false, temperature: gpuTemperature }),
         }, mem.total > 0);
       }
       const thermal = power.thermalPressure && power.thermalPressure !== "Nominal";
       return tagCollectionResult({
         ...base,
-        temperature: null,
+        unavailable: gpuUnavailable,
+        temperature: gpuTemperature,
         usage: Number.isFinite(power.gpuActivePct) ? Math.round(power.gpuActivePct) : null,
         power: {
           draw: Number.isFinite(power.gpuW) ? power.gpuW : null,
@@ -309,7 +497,7 @@ export class MacSystemCollector extends SystemCollector {
         throttle: this._buildThrottle({ swThermal: thermal, smClockMHz: power.gpuFreqMHz }),
         thermalPressure: power.thermalPressure,
         powermetricsAvailable: true,
-        metricAvailability: macGpuAvailability({ powermetrics: true, temperature: null, usage: power.gpuActivePct, powerDraw: power.gpuW, memory: mem.total }),
+        metricAvailability: macGpuAvailability({ powermetrics: true, temperature: gpuTemperature, usage: power.gpuActivePct, powerDraw: power.gpuW, memory: mem.total }),
       }, mem.total > 0);
     } catch (err) {
       console.error(`[MacSystemCollector] GPU error for ${this.spark.id}:`, err.message);
@@ -319,13 +507,28 @@ export class MacSystemCollector extends SystemCollector {
 
   async collectCpu() {
     try {
-      const snap = await this._snapshot();
+      const [snap, temps] = await Promise.all([this._snapshot(), this._temps()]);
       const parsedUsage = parseTopCpu(snap.top);
       const valid = parsedUsage != null && Number.isFinite(parsedUsage);
       const usage = valid ? parsedUsage : null;
       this.lastCpuUsagePct = usage;
       const draw = Number.isFinite(this._lastPower?.cpuW) ? this._lastPower.cpuW : null;
-      return tagCollectionResult({ usage, usageAvailable: valid, temperature: null, draw, tdp: 0 }, valid);
+      // Mean over the AppleSMC Tp/Te/Ts group, the same convention
+      // agents/macos/sparkdash_mac_agent.py uses. No Apple Silicon chip exposes a
+      // sensor literally named "CPU temperature", so this is a group mean rather
+      // than a per-cluster reading. See macTempProbe.py for the mapping.
+      const temperature = temps?.cpu?.celsius ?? null;
+      const measured = temperature != null;
+      // CpuPanel picks its provenance tooltip from temperatureLabel: left unset,
+      // the reading gets described as "an ACPI/board thermal zone", which is wrong
+      // for Apple Silicon. "CPU" is what SystemCollector uses for a CPU sensor
+      // group, and it keeps the tile titled simply "CPU temperature".
+      const temperatureLabel = measured ? "CPU" : null;
+      const temperatureSource = measured ? temps?.cpu?.source ?? null : null;
+      return tagCollectionResult(
+        { usage, usageAvailable: valid, temperature, temperatureLabel, temperatureSource, draw, tdp: 0 },
+        valid
+      );
     } catch (err) {
       console.error(`[MacSystemCollector] CPU error for ${this.spark.id}:`, err.message);
       return this._defaultCpu();
@@ -337,7 +540,7 @@ export class MacSystemCollector extends SystemCollector {
       const snap = await this._snapshot();
       const mem = await this._unified(snap);
       const swap = parseSwapUsage(parseSysctl(snap.sysctl)["vm.swapusage"]);
-      return { used: mem.used, total: mem.total, percentage: mem.percentage, swap };
+      return { used: mem.used, total: mem.total, percentage: mem.percentage, swap, physical: mem.physical, memoryPressure: mem.memoryPressure };
     } catch (err) {
       console.error(`[MacSystemCollector] RAM error for ${this.spark.id}:`, err.message);
       return this._defaultRam();
@@ -357,7 +560,32 @@ export class MacSystemCollector extends SystemCollector {
   async collectStorage() {
     try {
       const snap = await this._snapshot();
-      return parseDf(snap.df, this.spark.disabledDevices || []);
+      const disks = parseDf(snap.df, this.spark.disabledDevices || []);
+      const ioByDev = parseIoregDiskBytes(snap.ioreg);
+      if (ioByDev.size > 0) {
+        const now = Date.now();
+        const prev = this._lastDiskIo;
+        const dtSec = prev ? (now - prev.time) / 1000 : 0;
+        if (prev && dtSec > 0) {
+          for (const d of disks) {
+            const parent = (String(d.device).match(/^(disk\d+)/) || [])[1];
+            // Sealed system root mounts as a snapshot (disk3s1s1) of the System
+            // volume (disk3s1); only the snapshot suffix differs.
+            const base = (String(d.device).match(/^(disk\d+s\d+)/) || [])[1];
+            const key = ioByDev.has(d.device)
+              ? d.device
+              : (base && base !== d.device && ioByDev.has(base) ? base : null)
+                ?? (parent && ioByDev.has(parent) ? parent : null);
+            if (!key || !prev.byDev.has(key)) continue;
+            const p = prev.byDev.get(key);
+            const c = ioByDev.get(key);
+            d.readSpeed = Math.max(0, Math.round((c.readBytes - p.readBytes) / dtSec));
+            d.writeSpeed = Math.max(0, Math.round((c.writeBytes - p.writeBytes) / dtSec));
+          }
+        }
+        this._lastDiskIo = { time: now, byDev: ioByDev };
+      }
+      return disks;
     } catch (err) {
       console.error(`[MacSystemCollector] Storage error for ${this.spark.id}:`, err.message);
       return [];

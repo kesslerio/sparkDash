@@ -268,8 +268,23 @@
   color: var(--color-danger);
   font-size: 0.75rem;
 }
+.modal-sheet__success {
+  padding: 0.6rem 0.8rem;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--color-success) 35%, transparent);
+  background: color-mix(in srgb, var(--color-success) 12%, transparent);
+  color: var(--color-success);
+  font-size: 0.75rem;
+}
 .settings-panel > .modal-sheet__error {
   margin: 0 1.35rem 0.75rem;
+}
+
+.modal-sheet__pinned {
+  flex-shrink: 0;
+  padding: 0.75rem 1.35rem;
+  border-top: 1px solid var(--color-border);
+  background: var(--color-surface);
 }
 
 .modal-sheet__footer,
@@ -334,6 +349,9 @@
 }
 .field-hint.is-ok {
   color: var(--color-success);
+}
+.field-hint.is-err {
+  color: var(--color-danger);
 }
 .field-input--mono {
   font-family: var(--font-mono, "Geist Mono", ui-monospace, monospace);
@@ -1389,6 +1407,28 @@
   text-align: center;
 }
 .set-price .field-input--price {
+  width: 6rem;
+  text-align: right;
+}
+
+/* Settings: flat or time-of-use electricity price, one row per period. */
+.set-tariff {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+.set-tariff__unit {
+  color: var(--color-muted);
+  font-size: 0.85em;
+}
+.set-tariff__period {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.set-tariff__period .field-input--price {
   width: 6rem;
   text-align: right;
 }
@@ -2463,4 +2503,34 @@
     grid-template-columns: 1fr;
     gap: 2px;
   }
+}
+
+/* A hint elsewhere that opens Settings at a section (ui/SettingsLink). */
+.settings-link {
+  color: var(--color-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* NAS monitoring options fields inside Add/Edit dialogs */
+.nas-options {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--color-border);
+}
+.nas-options__title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-strong);
+}
+.nas-options__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 10px;
+}
+.nas-options__grid-err {
+  grid-column: 1 / -1;
 }

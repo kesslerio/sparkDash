@@ -1,4 +1,4 @@
-import { benchId } from "../../constants";
+import { benchId, llmServerId } from "../../constants";
 import { BenchIcon } from "../bench/BenchIcon";
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
@@ -26,6 +26,7 @@ import type { BenchKind } from "./BenchSwitcher";
 import { engineStateLabel } from "./llmEngineState";
 import { isLlmIdle } from "../../shared/llmIdle";
 import { formatSince } from "../../shared/formatSince";
+import { formatKvTokens } from "../../shared/formatBytes";
 import { measuredGenerationTps } from "../../shared/llmRate";
 import { ConversationList } from "./ConversationList";
 import { LlmCachePanel } from "./LlmCachePanel";
@@ -44,20 +45,6 @@ interface LlmPanelProps {
   className?: string;
   conversations?: ConversationRow[];
   onAddHarness?: () => void;
-}
-
-/** Compact token counts for the KV pool tile (883552 → 884k). */
-function formatKvTokens(n: number): string {
-  const abs = Math.abs(n);
-  if (abs >= 1_000_000) {
-    const v = Math.round((n / 1_000_000) * 10) / 10;
-    return `${Number.isInteger(v) ? v.toFixed(0) : v.toFixed(1)}M`;
-  }
-  if (abs >= 1000) {
-    const v = abs >= 10_000 ? Math.round(n / 1000) : Math.round((n / 1000) * 10) / 10;
-    return `${Number.isInteger(v) ? v.toFixed(0) : v.toFixed(1)}k`;
-  }
-  return Math.round(n).toLocaleString();
 }
 
 function formatKvBytes(n: number): string {
@@ -524,10 +511,13 @@ export function LlmPanel({
 
   const fmtTps = (n: number) => (n >= 1000 ? Math.round(n).toLocaleString() : n.toFixed(1));
   const fmtAvg = (n: number) => (n >= 100 ? n.toFixed(0) : n.toFixed(1));
-  const isVllm = llm != null && (llm.backend === "vllm" || llm.backend === "q27" || llm.backend === "radiance" || llm.backend === "flare" || llm.backend === "locals" || llm.backend === "splash");
+  const isVllm = llm != null && (llm.backend === "vllm" || llm.backend === "q27" || llm.backend === "radiance" || llm.backend === "flare" || llm.backend === "locals" || llm.backend === "splash" || llm.backend === "ignis" || llm.backend === "infernix");
   // FreeToken reports KV use, active requests and a TTFT mean in /v1/stats; the tiles below are null-gated.
   const isFreeToken = llm?.backend === "freetoken";
-  const showEngineTiles = isVllm || isFreeToken || isStrata;
+  // Pico publishes the two request gauges on /metrics (pico-dgx-ds4 >= the /metrics front end); every
+  // other tile stays null-gated, so a build without counters shows only what it measured.
+  const isPicoCounters = isPico && llm?.requestsRunning != null;
+  const showEngineTiles = isVllm || isFreeToken || isStrata || isPicoCounters;
   const kvTone =
     llm?.kvCacheUsage == null
       ? ""
@@ -618,6 +608,21 @@ export function LlmPanel({
           )}
           <button
             type="button"
+            title={t("llm.openServerViewHelp")}
+            onClick={() =>
+              window.dispatchEvent(
+                new CustomEvent("sparkdash:navigate", {
+                  detail: { id: llmServerId(sparkId) },
+                })
+              )
+            }
+            className="btn btn--sm btn--ghost"
+          >
+            <BotIcon />
+            <span>{t("llm.openServerView")}</span>
+          </button>
+          <button
+            type="button"
             title={showSettings ? t("llm.done") : t("llm.settings.title")}
             onClick={() => {
               if (showSettings) {
@@ -688,6 +693,14 @@ export function LlmPanel({
               className="btn btn--sm"
             >
               TensorFold :8888
+            </button>
+            <button
+              type="button"
+              title={t("llm.settings.infernixPreset")}
+              onClick={() => setPortDraft("8080")}
+              className="btn btn--sm"
+            >
+              Infernix :8080
             </button>
           </div>
           <label className="sp-field">
@@ -805,7 +818,7 @@ export function LlmPanel({
                     <span className="ov-tps__dots" aria-hidden />
                     <small>{t("llm.decoding")}</small>
                   </>
-                ) : isPico && !sampledDecode && llm?.generationTpsSource !== "dashboard-stream" ? (
+                ) : isPico && llm?.generationTpsSource == null ? (
                   <span title={t("llm.sampleOffHelp")}>—</span>
                 ) : (
                   <>
@@ -879,10 +892,14 @@ export function LlmPanel({
               <TrendLine data={prefillHistory} height={44} color="var(--color-info)" />
               {prefillAvg != null && <span className="sp-avg mono">{t("llm.average", { value: fmtAvg(prefillAvg) })}</span>}
               {isStrata && prefillTps > 0 && <span className="sp-avg">{t("llm.lastReportedMean")}</span>}
-              {(isTensorFold || isPico) && !completedPrefill && prefillTps <= 0 && <span className="sp-avg">{t("llm.notMeasuredLive")}</span>}
+              {(isTensorFold || isPico) && !completedPrefill && prefillTps <= 0 && !llm?.prefillActive && (
+                <span className="sp-avg">{t("llm.notMeasuredLive")}</span>
+              )}
               {measured && completedPrefill && (
                 <span className="sp-avg" title={t("llm.completedPrefillHelp")}>
-                  {t("llm.effectiveIncludesCached")}
+                  {llm?.prefillTpsSource === "completed-split"
+                    ? t("llm.completedPrefillSplit")
+                    : t("llm.effectiveIncludesCached")}
                 </span>
               )}
             </div>
@@ -1003,7 +1020,7 @@ export function LlmPanel({
               className="sp-tile"
               title={
                 llm?.totalOutputTokens != null && llm.totalOutputTokens > 0
-                  ? `${llm.totalOutputTokens.toLocaleString()} tokens · ${t("llm.engineGeneratedHelp")}`
+                  ? t("llm.engineGeneratedWithCount", { value: llm.totalOutputTokens.toLocaleString(), help: t("llm.engineGeneratedHelp") })
                   : t("llm.engineGeneratedHelp")
               }
             >

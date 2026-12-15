@@ -1,6 +1,7 @@
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flush, render } from "../../testing/render";
+import { makeSpark } from "../../testing/fixtures";
 import type { MetricsHistoryData, MetricsHistoryResponse } from "../../api/types";
 import { nearestIndex, segmentRuns, windowStats, yDomain } from "./HistoryChart";
 import { HISTORY_POLL_MS, HISTORY_RANGE_KEY, HistoryPanel } from "./HistoryPanel";
@@ -52,6 +53,15 @@ describe("complete cache history", () => {
     expect(container.textContent).toContain("engine restart");
     expect(container.textContent).toContain("counter reset");
     expect(container.textContent).toContain("Demand / latency / headroom");
+    try {
+      await act(() => setLocale("zh-CN"));
+      expect(chart(container, "cache-8888-store").textContent).toContain("快照存储 · :8888");
+      expect(container.querySelector("[data-cache-pressure] summary")?.textContent).toContain("缓存事件与压力");
+      expect(container.querySelectorAll("[data-cache-event]").length).toBe(2);
+      expect(container.textContent).toContain("89.11%");
+    } finally {
+      await act(() => setLocale("en"));
+    }
   });
 });
 
@@ -242,6 +252,23 @@ describe("HistoryPanel", () => {
     expect(gpu.querySelector('[data-axis="xend"]')!.textContent).not.toBe("");
   });
 
+  it("labels the KV stream rows as live and matches them to the history endpoint port", async () => {
+    fetchHistory.mockResolvedValue(data());
+    const kvPoolUsage = [{ pool: "2", ratio: 0 }, { pool: "9", ratio: 0.39 }];
+    const base = makeSpark().metrics.llm[0];
+    const { container } = render(<HistoryPanel sparkId="spark-1" temperatureUnit="celsius"
+      liveLlm={[
+        { ...base, port: 9999, available: true, kvPoolUsage: [{ pool: "other", ratio: 0.88 }] },
+        { ...base, port: 8888, available: true, kvPoolUsage },
+      ]} />);
+    await flush();
+    act(() => plot(container, "llm-8888-kv").focus());
+    const tooltip = chart(container, "llm-8888-kv").querySelector("[data-tooltip]");
+    expect(tooltip?.textContent).toContain("Current stream usage");
+    expect(tooltip?.textContent).toContain("Stream 9 · 39%");
+    expect(tooltip?.textContent).not.toContain("Stream other");
+  });
+
   it("shows the headroom thresholds on the free-memory chart", async () => {
     const { container } = await mount();
     const mem = chart(container, "memFree");
@@ -249,6 +276,29 @@ describe("HistoryPanel", () => {
     expect(mem.querySelectorAll("[data-threshold]")).toHaveLength(2);
     expect(mem.textContent).toContain("low 8.0 GB");
     expect(mem.textContent).toContain("critical 4.0 GB");
+  });
+
+  it("shares one chart and all three thresholds for identical GB10 memory traces", async () => {
+    const points = data().points.map((p) => ({ ...p, memAvailableMB: p.memFreeMB }));
+    const { container } = await mount(data({ points }));
+    expect(container.querySelector('[data-chart="memAvailable"]')).toBeNull();
+    const mem = chart(container, "memFree");
+    expect(mem.querySelectorAll("[data-threshold]")).toHaveLength(3);
+    expect(mem.textContent).toContain("prior validation 16 GiB");
+  });
+
+  it("keeps MemAvailable separate when the GB10 history has different sample coverage", async () => {
+    const points = data().points.map((p, i) => ({ ...p, memAvailableMB: i === 0 ? undefined : p.memFreeMB }));
+    const { container } = await mount(data({ points }));
+    expect(chart(container, "memAvailable").textContent).toContain("prior validation 16 GiB");
+  });
+
+  it("keeps MemAvailable separate from discrete GPU VRAM even if the numbers match", async () => {
+    const points = data().points.map((p) => ({ ...p, memAvailableMB: p.memFreeMB }));
+    fetchHistory.mockResolvedValue(data({ points }));
+    const { container } = render(<HistoryPanel sparkId="h" kind="host" platform="linux" temperatureUnit="celsius" />);
+    await flush();
+    expect(chart(container, "memAvailable").textContent).toContain("prior validation 16 GiB");
   });
 
   it("charts what consumed a unified pool in its own cell, and adds none on a discrete card", async () => {
@@ -333,6 +383,62 @@ describe("HistoryPanel", () => {
     expect(chart(container, "llm-8888-gen")).toBeTruthy();
     expect(chart(container, "llm-8888-prefill").textContent).toContain("No data in this range");
     expect(chart(container, "llm-8888-kv")).toBeTruthy();
+  });
+
+  it("shows used over pool tokens on the KV chart when the ratio is a pool share", async () => {
+    fetchHistory.mockResolvedValue(data());
+    const live = { ...makeSpark().metrics.llm[0], port: 8888, kvCacheTokens: 6_291_456, kvCacheUsageBasis: "pool" as const };
+    const { container } = render(
+      <HistoryPanel sparkId="spark-1" kind="spark" temperatureUnit="celsius" liveLlm={[live]} />,
+    );
+    await flush();
+    // Newest bucket: 25% of the 6,291,456-token pool → 1.6M of 6.3M.
+    const readout = chart(container, "llm-8888-kv").querySelector('[data-readout="kvUsage"]')!;
+    expect(readout.querySelector("b")!.textContent).toBe("25%");
+    expect(readout.querySelector("[data-tokens]")!.textContent).toBe("1.6M / 6.3M tok (at current pool size)");
+    // Focus lands on the newest timeline bucket, where this endpoint reported no KV;
+    // Home moves to the first bucket, which has the 25% reading.
+    const kvPlot = plot(container, "llm-8888-kv");
+    act(() => kvPlot.focus());
+    key(kvPlot, "Home");
+    expect(container.querySelector("[data-tooltip]")!.textContent).toContain("25% · 1.6M / 6.3M tok (at current pool size)");
+  });
+
+  it("shows only the pool size for a per-stream ratio (TensorFold)", async () => {
+    fetchHistory.mockResolvedValue(data());
+    // TensorFold's ratio is one stream's share of its own window, so no used figure is
+    // derived from it; the engine's pool size is still an absolute reading.
+    const live = { ...makeSpark().metrics.llm[0], port: 8888, kvCacheTokens: 2_101_248, kvCacheUsageBasis: "stream" as const };
+    const { container } = render(
+      <HistoryPanel sparkId="spark-1" kind="spark" temperatureUnit="celsius" liveLlm={[live]} />,
+    );
+    await flush();
+    const readout = chart(container, "llm-8888-kv").querySelector('[data-readout="kvUsage"]')!;
+    expect(readout.querySelector("[data-tokens]")!.textContent).toBe("pool 2.1M tok");
+    const kvPlot = plot(container, "llm-8888-kv");
+    act(() => kvPlot.focus());
+    key(kvPlot, "Home");
+    expect(container.querySelector("[data-tooltip]")!.textContent).toContain("pool 2.1M tok");
+  });
+
+  it("ignores unreachable or invalid endpoints for live KV pool size", async () => {
+    fetchHistory.mockResolvedValue(data());
+    const unreachable = { ...makeSpark().metrics.llm[0], port: 8888, available: false, kvCacheTokens: 6_291_456, kvCacheUsageBasis: "pool" as const };
+    const { container, root } = render(
+      <HistoryPanel sparkId="spark-1" kind="spark" temperatureUnit="celsius" liveLlm={[unreachable]} />,
+    );
+    await flush();
+    expect(chart(container, "llm-8888-kv").querySelector("[data-tokens]")).toBeNull();
+
+    const invalid = { ...makeSpark().metrics.llm[0], port: 8888, available: true, measurementValid: false, kvCacheTokens: 6_291_456, kvCacheUsageBasis: "pool" as const };
+    act(() => root.render(<HistoryPanel sparkId="spark-1" kind="spark" temperatureUnit="celsius" liveLlm={[invalid]} />));
+    await flush();
+    expect(chart(container, "llm-8888-kv").querySelector("[data-tokens]")).toBeNull();
+  });
+
+  it("shows no token reading without a live pool", async () => {
+    const { container } = await mount();
+    expect(chart(container, "llm-8888-kv").querySelector("[data-tokens]")).toBeNull();
   });
 
   it("moves one crosshair across every chart from the keyboard, with a tooltip", async () => {
@@ -470,6 +576,26 @@ describe("HistoryPanel", () => {
     expect(container.querySelector("[data-chart]")).not.toBeNull();
     act(() => notify!([{ isIntersecting: false }]));
     expect(container.querySelector("[data-chart]")).not.toBeNull(); // the last answer stays
+  });
+
+  it("shows sample-weighted active throughput alongside the whole-window average", async () => {
+    const { container } = await mount(data({ llm: [{ port: 8888, points: [
+      { t: T0, genTps: { avg: 30, max: 60, activeSum: 120, activeCount: 2 } },
+      { t: T0 + STEP, genTps: { avg: 0, max: 0, activeSum: 0, activeCount: 0 } },
+    ] }] }));
+    const summary = chart(container, "llm-8888-gen").querySelector('[data-stat="genTps"]')!;
+    expect(summary.textContent).toContain("avg 15.0");
+    expect(summary.textContent).toContain("Active avg 60.0");
+  });
+
+  it("omits active throughput in an idle or partially legacy window", async () => {
+    const idle = { avg: 0, max: 0, activeSum: 0, activeCount: 0 };
+    const { container } = await mount(data({ llm: [{ port: 8888, points: [
+      { t: T0, genTps: idle, prefillTps: { avg: 100, max: 100 } },
+      { t: T0 + STEP, genTps: idle, prefillTps: { avg: 50, max: 50, activeSum: 50, activeCount: 1 } },
+    ] }] }));
+    expect(chart(container, "llm-8888-gen").textContent).not.toContain("Active avg");
+    expect(chart(container, "llm-8888-prefill").textContent).not.toContain("Active avg");
   });
 
   it("shows avg / peak / low for the visible window, flagging low when no true min is stored", async () => {

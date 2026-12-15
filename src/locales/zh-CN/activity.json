@@ -127,6 +127,11 @@
     "hideDetails": "隐藏详情：{{label}}",
     "showDetails": "显示详情：{{label}}"
   },
+  "message": {
+    "throttleStarted": "{{name}} 开始热降频{{temperature}}",
+    "throttleStopped": "{{name}} 已停止热降频{{temperature}}",
+    "temperature": "（{{temperature}}°C）"
+  },
   "detail": {
     "message": "消息",
     "time": "时间",
@@ -170,6 +175,7 @@
     "linkSpeed": "链路缓慢",
     "roceLink": "RoCE 链路中断",
     "roceLoss": "RoCE 丢包",
+    "rocePressure": "RoCE 接收端压力",
     "healthOk": "健康正常",
     "notifySent": "通知已发送",
     "notifyFailed": "通知失败",

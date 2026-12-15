@@ -98,7 +98,18 @@ function parseMaxActiveBenchJobs(raw) {
 const MAX_ACTIVE_BENCH_JOBS = parseMaxActiveBenchJobs(process.env.MAX_ACTIVE_BENCH_JOBS);
 const COMFY_PROBE_TIMEOUT_MS = parseInt(process.env.COMFY_PROBE_TIMEOUT_MS || "3000", 10);
 const TAILSCALE_PROBE_TIMEOUT_MS = parseInt(process.env.TAILSCALE_PROBE_TIMEOUT_MS || "8000", 10);
-const SSH_CONNECT_TIMEOUT = 5; // seconds
+const ATTIC_PROBE_TIMEOUT_MS = parseInt(process.env.ATTIC_PROBE_TIMEOUT_MS || "8000", 10);
+/**
+ * SSH connect timeout, in seconds. The default suits LAN and healthy Tailscale
+ * links. A unit reached over a DERP relay (no direct path) can spend 300-900 ms
+ * per hop, so a 5 s budget intermittently loses the handshake and the unit flaps
+ * online/offline; SSH_CONNECT_TIMEOUT lets such an install widen it. Clamped to
+ * 2-120 so a bad value cannot stall a collector tick.
+ */
+const SSH_CONNECT_TIMEOUT = (() => {
+  const n = Number.parseInt(String(process.env.SSH_CONNECT_TIMEOUT ?? ""), 10);
+  return Number.isInteger(n) ? Math.min(120, Math.max(2, n)) : 5;
+})();
 // Reuse one authenticated SSH connection per Spark instead of dialing a new one
 // for every collector tick. Set SSH_MULTIPLEX=0 to go back to one connection
 // per command (e.g. an sshd with `MaxSessions 1`).
@@ -117,10 +128,18 @@ const POLL_INTERVAL_LLM = parseInt(process.env.POLL_INTERVAL_LLM || "2000", 10);
 const POLL_INTERVAL_COMFY = parseInt(process.env.POLL_INTERVAL_COMFY || "2000", 10);
 // Tailnet membership changes slowly; each poll is an SSH round-trip.
 const POLL_INTERVAL_TAILSCALE = parseInt(process.env.POLL_INTERVAL_TAILSCALE || "30000", 10);
+// The display-carveout card: what is lent changes when a server starts or stops; each poll is an SSH round-trip.
+const POLL_INTERVAL_ATTIC = parseInt(process.env.POLL_INTERVAL_ATTIC || "15000", 10);
+// NAS per-drive health: an SSH round trip (plus per-disk smartctl, which can touch drives).
+// Slow on purpose so idle drives keep spinning down.
+const POLL_INTERVAL_DRIVES = parseInt(process.env.POLL_INTERVAL_DRIVES || "60000", 10);
 // Incremental kernel error reads after backfill, independent of the GPU poll interval.
 const POLL_INTERVAL_NVERR = parseInt(process.env.POLL_INTERVAL_NVERR || "60000", 10);
 // dmon -c 1 -d 1 blocks ~1s; default 2s avoids stacking with in-flight guards
 const POLL_INTERVAL_BANDWIDTH = parseInt(process.env.POLL_INTERVAL_BANDWIDTH || "2000", 10);
+// Local nvidia-smi --query-compute-apps refresh while the long-lived GPU readers
+// are on (the per-process list is the one query still spawned per read).
+const POLL_INTERVAL_COMPUTE_APPS = parseInt(process.env.POLL_INTERVAL_COMPUTE_APPS || "5000", 10);
 // Dedicated liveness (sshTest / local ping) cadence — not a metric domain.
 const POLL_INTERVAL_LIVENESS = parseInt(process.env.POLL_INTERVAL_LIVENESS || "5000", 10);
 // Hermes Agent update check cadence. `hermes update --check` runs `git fetch`
@@ -272,6 +291,7 @@ export {
   LLM_PROBE_TIMEOUT_MS,
   COMFY_PROBE_TIMEOUT_MS,
   TAILSCALE_PROBE_TIMEOUT_MS,
+  ATTIC_PROBE_TIMEOUT_MS,
   SSH_CONNECT_TIMEOUT,
   SSH_MULTIPLEX,
   POLL_INTERVAL_GPU,
@@ -283,8 +303,11 @@ export {
   MAX_ACTIVE_BENCH_JOBS,
   parseMaxActiveBenchJobs,
   POLL_INTERVAL_TAILSCALE,
+  POLL_INTERVAL_ATTIC,
+  POLL_INTERVAL_DRIVES,
   POLL_INTERVAL_NVERR,
   POLL_INTERVAL_BANDWIDTH,
+  POLL_INTERVAL_COMPUTE_APPS,
   POLL_INTERVAL_LIVENESS,
   POLL_INTERVAL_HERMES,
   BANDWIDTH_MIN_INTERVAL_MS,

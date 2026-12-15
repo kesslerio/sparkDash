@@ -1,6 +1,7 @@
 // First on purpose: imports are evaluated in order, and config.js, settings.js
 // and the bench modules read process.env while they load.
 import "dotenv/config";
+import { registerAtticInstallRoute } from "./attic/install.js";
 import express from "express";
 import { createServer } from "http";
 import { WebSocketServer } from "ws";
@@ -16,6 +17,7 @@ import { sshExec } from "./collectors/ssh.js";
 import { comfyCancelJob } from "./collectors/comfyActions.js";
 import {
   validateSparkTarget,
+  validateNasOptions,
   normalizeSshPort,
   createRateLimiter,
   assertAllowedTarget,
@@ -77,6 +79,8 @@ import { EventLog } from "./events/EventLog.js";
 import { planListenRetry } from "./listenRetry.js";
 import { UnitHistory } from "./metrics/UnitHistory.js";
 import { createUnitHistoryRuntime, registerUnitHistoryRoutes } from "./metrics/UnitHistoryRuntime.js";
+import { HISTORY_RANGES } from "./metrics/historyTiers.js";
+import { computeLlmInsights } from "./metrics/llmInsights.js";
 import { CacheHistory } from "./metrics/CacheHistory.js";
 import { LauncherStore } from "./llmlaunch/LauncherStore.js";
 import { LauncherManager, defaultExec } from "./llmlaunch/LauncherManager.js";
@@ -85,6 +89,7 @@ import { ToolEvalStore } from "./tooleval/ToolEvalStore.js";
 import { ToolEvalManager } from "./tooleval/ToolEvalManager.js";
 import { registerToolEvalRoutes } from "./tooleval/routes.js";
 import { registerApiKeysRoutes } from "./apiKeys/routes.js";
+import { registerTrainingProgressRoutes } from "./training/progress.js";
 import { benchEvent } from "./events/eventFormat.js";
 import {
   createFleetEnergyRuntime,
@@ -101,12 +106,17 @@ import {
 import { TailscaleProbe } from "./collectors/TailscaleProbe.js";
 import { inspectStartupPreflight, logStartupPreflight } from "./startupPreflight.js";
 import { readServerVersion } from "./serverVersion.js";
+import { createUpdateChecker } from "./updateCheck.js";
 import { PROMETHEUS_CONTENT_TYPE, metricsEntries, renderPrometheusMetrics } from "./prometheus.js";
+import { eventI18n, responseI18n } from "./i18n/messages.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, "..");
 const SERVER_VERSION = readServerVersion(ROOT);
+/** Lazy self-update check: the upstream answer is reused for six hours after a
+ * successful check; a failed check backs off from five minutes. */
+const updateChecker = createUpdateChecker({ currentVersion: SERVER_VERSION });
 
 // Default to loopback. A non-loopback bind without SPARKDASH_TOKEN stays OPEN —
 // anyone who can reach the port can mutate settings and power units — unless
@@ -325,7 +335,7 @@ const inferenceActivity = new InferenceActivityStore();
 const occupancy = createOccupancyRuntime({ listSparks: () => registry.sparks });
 
 const fleetEnergyTracker = new FleetEnergyTracker({
-  nodeIds: registry.sparkIds,
+  nodeIds: registry.energySparkIds,
   filePath: FLEET_ENERGY_JSON_PATH,
   monthlyFilePath: FLEET_ENERGY_MONTHLY_JSON_PATH,
 });
@@ -497,14 +507,14 @@ function startAllMonitors() {
 
 /** Snapshots in registry tab order (not Map insertion order). */
 function orderedSnapshots() {
-  const conversations = occupancy.projection().bySpark;
-  return registry.sparkIds
+  const snapshots = registry.sparkIds
     .map((id) => monitors.get(id))
     .filter(Boolean)
-    .map((m) => {
-      const snap = m.snapshot();
-      return { ...snap, conversations: conversations[snap.id] || {} };
-    });
+    .map((m) => m.snapshot());
+  // Pi placement needs the live LLM entries each card monitors, so the
+  // projection reads the snapshots it is about to return.
+  const conversations = occupancy.projection(snapshots).bySpark;
+  return snapshots.map((snap) => ({ ...snap, conversations: conversations[snap.id] || {} }));
 }
 
 // Wall power from external meters (smart strips, PDUs, Home Assistant), recorded by the
@@ -554,6 +564,13 @@ const app = express();
 const server = createServer(app);
 
 app.use(express.json());
+// Shallow compatibility metadata for top-level JSON responses only. Nested
+// result/archive/diagnostic objects are intentionally never traversed.
+app.use((req, res, next) => {
+  const json = res.json.bind(res);
+  res.json = (body) => json(responseI18n(body));
+  next();
+});
 // Registered ahead of the auth middleware: a remote browser holding no token
 // (or a stale one) must still be able to learn that it needs one.
 app.get("/api/auth/status", createHostGuardMiddleware(), (req, res) => {
@@ -561,6 +578,7 @@ app.get("/api/auth/status", createHostGuardMiddleware(), (req, res) => {
 });
 app.use(createAuthMiddleware());
 occupancy.register(app);
+const trainingProgress = registerTrainingProgressRoutes(app, { getSparks: () => registry.sparks });
 
 /** Fleet event log, newest first. Query: limit, sparkId, sinceId. */
 app.get("/api/events", (req, res) => {
@@ -574,6 +592,9 @@ app.get("/api/events", (req, res) => {
       sparkId,
       sinceId: Number.isFinite(sinceId) ? sinceId : undefined,
       beforeId: Number.isFinite(beforeId) ? beforeId : undefined,
+    }).map((event) => {
+      const i18n = eventI18n(event);
+      return i18n ? { ...event, i18n } : event;
     }),
     // Lets the page know whether "load older" can return anything.
     oldestId: eventLog.oldestId?.() ?? null,
@@ -624,6 +645,23 @@ app.get("/api/health", (_req, res) => {
   res.json({ ...inspectHealth(process.env.BIND_HOST || "127.0.0.1"), version: SERVER_VERSION });
 });
 
+// Read-only and silent on failure: the dashboard shows a notice only when the
+// answer is a definite "upstream is newer".
+app.get("/api/update-status", async (_req, res) => {
+  try {
+    res.json(await updateChecker.status());
+  } catch {
+    res.json({
+      enabled: true,
+      currentVersion: SERVER_VERSION,
+      latestVersion: null,
+      updateAvailable: null,
+      notes: null,
+      checkedAt: null,
+    });
+  }
+});
+
 function clientKey(req) {
   return req.ip || req.socket?.remoteAddress || "unknown";
 }
@@ -657,12 +695,13 @@ app.post("/api/sparks/test", async (req, res) => {
       lanIp: body.lanIp || "",
       llmHost: body.llmHost,
       cx7Ip: body.cx7Ip || null,
-      platform: body.platform === "windows" ? "windows" : body.platform === "darwin" ? "darwin" : "linux",
-      kind: body.platform === "windows" ? "host" : body.kind,
-      isLocal: Boolean(body.isLocal),
-      role: body.role,
-      workerNode: Boolean(body.workerNode),
-      llmMonitoring: body.llmMonitoring,
+      platform: body.kind === "nas" ? "linux" : body.platform === "windows" ? "windows" : body.platform === "darwin" ? "darwin" : "linux",
+      kind: body.platform === "windows" && body.kind !== "nas" ? "host" : body.kind,
+      // Test what saving would keep: a NAS is always a remote, standalone unit with LLM monitoring opt-in.
+      isLocal: body.kind === "nas" ? false : Boolean(body.isLocal),
+      role: body.kind === "nas" ? "standalone" : body.role,
+      workerNode: body.kind === "nas" ? false : Boolean(body.workerNode),
+      llmMonitoring: body.kind === "nas" ? body.llmMonitoring === true : body.llmMonitoring,
       llmPort: resolveLlmPort(body),
       comfyPort: resolveComfyPort(body),
       comfyMonitoring: Boolean(body.comfyMonitoring),
@@ -703,7 +742,7 @@ app.post("/api/sparks", (req, res) => {
       return res.status(400).json({ error: validationError });
     }
     const spark = registry.addSpark(req.body);
-    fleetEnergyTracker.invalidateMembership(registry.sparkIds);
+    fleetEnergyTracker.invalidateMembership(registry.energySparkIds);
     startMonitor(spark);
     recordEvent({
       type: "spark.added",
@@ -743,6 +782,10 @@ app.patch("/api/sparks/:id", (req, res) => {
         return res.status(400).json({ error: validationError });
       }
     }
+    if (body.nas !== undefined) {
+      const nasError = validateNasOptions(body.nas);
+      if (nasError) return res.status(400).json({ error: nasError });
+    }
 
     // Password-only update: hot-apply without full monitor restart
     const keys = Object.keys(body).filter((k) => k !== "ssh");
@@ -781,7 +824,7 @@ app.delete("/api/sparks/:id", (req, res) => {
   try {
     const removed = registry.removeSpark(req.params.id);
     if (!removed) return res.status(404).json({ error: "Spark not found" });
-    fleetEnergyTracker.invalidateMembership(registry.sparkIds);
+    fleetEnergyTracker.invalidateMembership(registry.energySparkIds);
     stopMonitor(req.params.id);
     launcherManager.removeSpark(req.params.id);
     launcherStatusCache.delete(req.params.id);
@@ -818,7 +861,7 @@ app.put("/api/sparks/order", (req, res) => {
 
 // ─── Global settings ──────────────────────────────────────
 app.get("/api/settings", (_req, res) => {
-  res.json({ ...getSettings(), inferenceActivityEnabled: inferenceActivity.enabled });
+  res.json({ ...getSettings(), inferenceActivityEnabled: inferenceActivity.enabled, trainingProgressEnabled: trainingProgress.enabled });
 });
 
 app.put("/api/settings", (req, res) => {
@@ -835,7 +878,7 @@ app.put("/api/settings", (req, res) => {
     }
     // MQTT broker URL / prefix / enablement changed: reconnect (a no-op otherwise).
     mqttPublisher.applySettings();
-    res.json({ ...newSettings, inferenceActivityEnabled: inferenceActivity.enabled });
+    res.json({ ...newSettings, inferenceActivityEnabled: inferenceActivity.enabled, trainingProgressEnabled: trainingProgress.enabled });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -959,6 +1002,11 @@ function launcherContext(req, res) {
   const spark = registry.getSpark(req.params.id);
   if (!spark) {
     res.status(404).json({ error: "Spark not found" });
+    return null;
+  }
+  if (spark.kind === "nas") {
+    // A NAS is a read-only monitor: sparkDash does not start processes on it.
+    res.status(400).json({ error: "Starting and stopping models from sparkDash is not supported on NAS units" });
     return null;
   }
   if (spark.platform === "windows") {
@@ -1534,6 +1582,48 @@ app.get("/api/sparks/:id/llm/daily", (req, res) => {
   let days = req.query.days != null ? Number(req.query.days) : 14;
   if (!Number.isFinite(days)) days = 14;
   res.json(llmDaily.getSeries(spark.id, port, { days }));
+});
+
+/**
+ * LLM server insights: queue-depth bins, the queue-vs-decode knee, request-time
+ * breakdown, cache savings, KV/device pressure and MTP efficiency for one
+ * endpoint. Query: port (required for multi-port), range (1h|6h|24h|7d|30d,
+ * default 24h). `{ enabled: false }` while metrics history is off.
+ */
+app.get("/api/sparks/:id/llm/insights", (req, res) => {
+  const spark = registry.getSpark(req.params.id);
+  if (!spark) return res.status(404).json({ error: "Spark not found" });
+  const ports =
+    Array.isArray(spark.llmPorts) && spark.llmPorts.length
+      ? spark.llmPorts
+      : [resolveLlmPort(spark)];
+  const port = req.query.port != null ? Number(req.query.port) : ports[0];
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return res.status(400).json({ error: "Invalid port" });
+  }
+  const range = req.query.range ?? "24h";
+  if (typeof range !== "string" || !Object.hasOwn(HISTORY_RANGES, range)) {
+    return res.status(400).json({
+      error: `range must be one of: ${Object.keys(HISTORY_RANGES).join(", ")}`,
+    });
+  }
+  if (!metricsHistoryEnabled()) return res.json({ enabled: false });
+  const atMs = Date.now();
+  const history = unitHistory.query(spark.id, range, atMs, { withCounts: true });
+  const entry = history.llm.find((e) => e.port === port) ?? { port, points: [] };
+  const snap = monitors.get(spark.id)?.snapshot() ?? null;
+  const live = Array.isArray(snap?.metrics?.llm)
+    ? snap.metrics.llm.find((e) => e.port === port) ?? null
+    : null;
+  res.json({
+    enabled: true,
+    port,
+    range,
+    stepMs: history.llmStepMs ?? history.stepMs,
+    from: history.from,
+    to: history.to,
+    ...computeLlmInsights({ points: entry.points, stepMs: history.llmStepMs ?? history.stepMs, live }),
+  });
 });
 
 /**
@@ -2444,6 +2534,10 @@ app.post("/api/sparks/shutdown-all", async (_req, res) => {
     ...registry.sparks.filter((s) => s.isLocal),
   ];
   for (const spark of ordered) {
+    if (spark.kind === "nas") {
+      results.push({ id: spark.id, ok: false, skipped: true, error: "NAS units are monitored read-only — skipped" });
+      continue;
+    }
     const monitor = monitors.get(spark.id);
     if (!monitor?.online) {
       results.push({ id: spark.id, ok: false, skipped: true, error: "Offline — skipped" });
@@ -2513,6 +2607,7 @@ app.post("/api/sparks/:id/shutdown", async (req, res) => {
   try {
     const spark = registry.getSpark(req.params.id);
     if (!spark) return res.status(404).json({ error: "Spark not found" });
+    if (spark.kind === "nas") return res.status(400).json({ error: "NAS units are monitored read-only; shut them down from the NAS itself" });
 
     // Local: verify the helper first — a missing or unauthorized helper is an
     // error, not a success (#379) — then send JSON before the power-off,
@@ -2572,6 +2667,14 @@ registerGpuClockRoutes(app, {
   allowChange: (req) => allowDestructive(principalKey(req)) && allowGlobalDestructive(clientKey(req)),
   rejectLimited,
   allowPlainPassword: () => getSettings().allowPlainSudoPassword === true,
+});
+
+registerAtticInstallRoute(app, {
+  registry,
+  allowRead: (req) => allowTest(principalKey(req)),
+  allowPlainPassword: () => getSettings().allowPlainSudoPassword === true,
+  allowChange: (req) => allowDestructive(principalKey(req)) && allowGlobalDestructive(clientKey(req)),
+  rejectLimited,
 });
 
 // Storage Manager: disk use of a Spark's folders and Docker images, and deleting them. Deleting

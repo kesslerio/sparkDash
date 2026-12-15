@@ -359,6 +359,54 @@ test("probe: a decode rate reported in /health is not replaced by the /metrics c
   const snap = await probe.probe();
   assert.equal(snap.totalOutputTokens, 5000);
   assert.equal(snap.generationTps, 33.5);
+  // /health's live decode is authoritative; the counterless /metrics scrape
+  // must not turn the same poll into a prefill.
+  assert.equal(probe.decodeActive, true);
+  assert.equal(probe.prefillActive, false);
+});
+
+test("_applyTensorFoldMetrics clears cumulative counters a scrape omits", async () => {
+  const probe = new LlmProbe({ lanIp: "192.0.2.10" }, 8888);
+  const fields = {
+    prefillSecondsTotal: 1,
+    prefillCountTotal: 2,
+    decodeSecondsTotal: 3,
+    decodeCountTotal: 4,
+    ttftSecondsTotal: 5,
+    ttftCountTotal: 6,
+    latencySecondsTotal: 7,
+    latencyCountTotal: 8,
+    tpotSecondsTotal: 9,
+    tpotCountTotal: 10,
+    decodeRoundsTotal: 11,
+    prefixCacheQueriesTotal: 12,
+    prefixCacheHitsTotal: 13,
+    mtpDraftedTotal: 14,
+    mtpAcceptedTotal: 15,
+    deviceMemoryBytes: 16,
+    deviceMemoryPeakBytes: 17,
+    clientDisconnectionsTotal: 18,
+    requestLatencySeconds: 19,
+    prefillP95Seconds: 20,
+    decodeP95Seconds: 21,
+  };
+  Object.assign(probe, fields);
+  probe._fetch = async (url) => {
+    if (String(url).endsWith("/metrics")) {
+      const txt = "tensorfold:requests_running 1\ntensorfold:requests_waiting 0\n";
+      return { ok: true, status: 200, text: async () => txt, json: async () => ({}) };
+    }
+    return notFound();
+  };
+  await probe._applyTensorFoldMetrics(2);
+  for (const name of Object.keys(fields)) {
+    assert.equal(probe[name], null, `${name} must be unknown, not the previous scrape`);
+  }
+
+  // A queue-only poll does not read them either: unknown, not stale.
+  Object.assign(probe, fields);
+  await probe._applyTensorFoldMetrics(undefined, true);
+  assert.equal(probe.prefillSecondsTotal, null);
 });
 
 test("probe: TensorFold with cumulative counters in /health reads only the queue from /metrics", async () => {
@@ -634,6 +682,139 @@ test("_applyTensorFoldMetrics reads the TensorFold 1.1 KV occupancy ratio", asyn
   assert.equal(probe.kvCacheUsage, 0.42);
   assert.equal(probe.requestsWaiting, 2);
   assert.equal(probe.requestsRunning, 1);
+});
+
+test("_applyTensorFoldMetrics reads the pool from the shard math, not from the ratio", async () => {
+  const probe = metricsProbe(() =>
+    [
+      'tensorfold:kv_cache_usage_ratio{pool="0"} 0',
+      "tensorfold:kv_shard_parts 2",
+      "tensorfold:kv_shard_part_rows 1050624",
+      'tensorfold:kv_shard_part_free{part="0"} 792576',
+      'tensorfold:kv_shard_part_free{part="1"} 641024',
+      'tensorfold:kv_shard_part_kept_rows{part="0"} 258048',
+      'tensorfold:kv_shard_part_kept_rows{part="1"} 409600',
+    ].join("\n")
+  );
+  await probe._applyTensorFoldMetrics(2);
+  // Capacity = 2 parts × 1,050,624 positions; free = both parts' unheld rows. On this
+  // live idle reading kept prompt states held the other 667,648 rows while the
+  // per-stream ratio read 0 — the ratio is no share of this pool.
+  assert.equal(probe.kvCacheTokens, 2 * 1050624);
+  assert.equal(probe.kvCacheTokensAvailable, 792576 + 641024);
+  assert.equal(probe.kvCacheUsage, 0);
+  assert.equal(probe.kvCacheUsageBasis, "stream");
+  const snap = probe._getSnapshot();
+  assert.equal(snap.kvCacheTokens, 2 * 1050624);
+  assert.equal(snap.kvCacheTokensAvailable, 792576 + 641024);
+  assert.equal(snap.kvCacheUsageBasis, "stream");
+});
+
+test("_applyTensorFoldMetrics keeps the pool unknown on a build without the shard series", async () => {
+  const probe = metricsProbe(() => "tensorfold:kv_cache_usage_ratio 0.42\n");
+  await probe._applyTensorFoldMetrics(2);
+  assert.equal(probe.kvCacheUsage, 0.42);
+  assert.equal(probe.kvCacheTokens, null);
+  assert.equal(probe.kvCacheTokensAvailable, null);
+  // No pool to describe, so no basis either.
+  assert.equal(probe.kvCacheUsageBasis, null);
+});
+
+test("_applyTensorFoldMetrics leaves the pool readings alone on a queue-only scrape", async () => {
+  let txt = [
+    "tensorfold:kv_shard_parts 2",
+    "tensorfold:kv_shard_part_rows 1050624",
+    "tensorfold:kv_shard_part_free 1433600",
+  ].join("\n");
+  const probe = metricsProbe(() => txt);
+  await probe._applyTensorFoldMetrics(2);
+  assert.equal(probe.kvCacheTokens, 2101248);
+  txt = "tensorfold:requests_waiting 3\n";
+  await probe._applyTensorFoldMetrics(2, true);
+  assert.equal(probe.requestsWaiting, 3);
+  assert.equal(probe.kvCacheTokens, 2101248);
+  assert.equal(probe.kvCacheTokensAvailable, 1433600);
+  assert.equal(probe.kvCacheUsageBasis, "stream");
+});
+
+test("_applyTensorFoldMetrics clears kvCacheTokensAvailable on failed or non-TensorFold scrapes", async () => {
+  let res = {
+    ok: true,
+    status: 200,
+    text: async () => [
+      "tensorfold:kv_shard_parts 2",
+      "tensorfold:kv_shard_part_rows 1050624",
+      "tensorfold:kv_shard_part_free 1433600",
+    ].join("\n"),
+  };
+  const probe = new LlmProbe({ lanIp: "192.0.2.10" }, 8888);
+  probe.backendType = "tensorfold";
+  probe._fetch = async () => res;
+  await probe._applyTensorFoldMetrics(2);
+  assert.equal(probe.kvCacheTokensAvailable, 1433600);
+
+  // HTTP error returns early; free tokens must not linger as current.
+  res = { ok: false, status: 503, text: async () => "" };
+  await probe._applyTensorFoldMetrics(2);
+  assert.equal(probe.kvCacheTokensAvailable, null);
+  assert.equal(probe._getSnapshot().kvCacheTokensAvailable, null);
+
+  // Restore, then verify network failure and non-TensorFold responses clear it too.
+  res = {
+    ok: true,
+    status: 200,
+    text: async () => [
+      "tensorfold:kv_shard_parts 2",
+      "tensorfold:kv_shard_part_rows 1050624",
+      "tensorfold:kv_shard_part_free 900000",
+    ].join("\n"),
+  };
+  await probe._applyTensorFoldMetrics(2);
+  assert.equal(probe.kvCacheTokensAvailable, 900000);
+
+  probe._fetch = async () => { throw new Error("ECONNREFUSED"); };
+  await probe._applyTensorFoldMetrics(2);
+  assert.equal(probe.kvCacheTokensAvailable, null);
+
+  probe._fetch = async () => res;
+  await probe._applyTensorFoldMetrics(2);
+  assert.equal(probe.kvCacheTokensAvailable, 900000);
+
+  res = { ok: true, status: 200, text: async () => "vllm:num_requests_running 1\n" };
+  await probe._applyTensorFoldMetrics(2);
+  assert.equal(probe.kvCacheTokensAvailable, null);
+});
+
+test("_applyTensorFoldMetrics rejects a malformed shard math instead of guessing", async () => {
+  const probe = metricsProbe(() =>
+    [
+      "tensorfold:kv_shard_parts 0",
+      "tensorfold:kv_shard_part_rows 1050624",
+      "tensorfold:kv_shard_part_free 100",
+    ].join("\n")
+  );
+  await probe._applyTensorFoldMetrics(2);
+  assert.equal(probe.kvCacheTokens, null);
+  assert.equal(probe.kvCacheTokensAvailable, null);
+  assert.equal(probe.kvCacheUsageBasis, null);
+});
+
+test("_applyTensorFoldMetrics clamps free rows and does not multiply repeated per-part gauges", async () => {
+  const probe = metricsProbe(() =>
+    [
+      'tensorfold:kv_shard_parts{part="0"} 2',
+      'tensorfold:kv_shard_parts{part="1"} 2',
+      'tensorfold:kv_shard_part_rows{part="0"} 10',
+      'tensorfold:kv_shard_part_rows{part="1"} 10',
+      'tensorfold:kv_shard_part_free{part="0"} 15',
+      'tensorfold:kv_shard_part_free{part="1"} 15',
+    ].join("\n")
+  );
+  await probe._applyTensorFoldMetrics(2);
+  // A per-part export repeats the same config: max keeps one pool's capacity (2 × 10)
+  // instead of multiplying it by the part count, and free rows clamp to it.
+  assert.equal(probe.kvCacheTokens, 20);
+  assert.equal(probe.kvCacheTokensAvailable, 20);
 });
 
 for (const [name, buckets, sum] of [
@@ -1074,6 +1255,35 @@ test("_applyTensorFoldMetrics: per-pool KV ratios report the worst lane, not the
   assert.equal(probe.kvCacheUsage, 0.38793);
 });
 
+test("_applyTensorFoldMetrics: exposes distinct current KV streams (with or without timestamps) and clears unavailable details", async () => {
+  let body = tfMetrics({ gen: 1000 }) + [
+    'tensorfold:kv_cache_usage_ratio{pool="9",device="a"} 0.39 1730000000000',
+    'tensorfold:kv_cache_usage_ratio{device="b",pool="2"} 0',
+    'tensorfold:kv_cache_usage_ratio{pool="4"} -1',
+    'tensorfold:kv_cache_usage_ratio{pool="7"} NaN',
+  ].join("\n");
+  const probe = metricsProbe(() => body);
+  await probe._applyTensorFoldMetrics(2);
+  assert.equal(probe.kvCacheUsage, 0.39);
+  assert.deepEqual(probe._getSnapshot().kvPoolUsage, [{ pool: "2", ratio: 0 }, { pool: "9", ratio: 0.39 }]);
+
+  await probe._applyTensorFoldMetrics(2, true);
+  assert.equal(probe._getSnapshot().kvPoolUsage, null);
+
+  await probe._applyTensorFoldMetrics(2);
+  assert.ok(probe._getSnapshot().kvPoolUsage);
+  probe._fetch = async () => ({ ok: false, status: 503 });
+  await probe._applyTensorFoldMetrics(2);
+  assert.equal(probe._getSnapshot().kvPoolUsage, null);
+
+  probe._fetch = async () => ({ ok: true, text: async () => body });
+
+  body = tfMetrics({ gen: 1000, kv: 0.42 });
+  await probe._applyTensorFoldMetrics(2);
+  assert.equal(probe.kvCacheUsage, 0.42);
+  assert.equal(probe.kvPoolUsage, null);
+});
+
 test("_applyTensorFoldMetrics: a single fleet-wide KV ratio is unchanged", async () => {
   const probe = metricsProbe(() => tfMetrics({ gen: 1000, kv: 0.42 }));
   await probe._applyTensorFoldMetrics(2);
@@ -1403,4 +1613,156 @@ test("TensorFold queue-only /metrics scrape reports the position gauges as unkno
   await f.probe._applyTensorFoldMetrics(undefined, true);
   assert.equal(f.probe.prefillProgressTokens, null);
   assert.equal(f.probe.generationProgressTokens, null);
+});
+
+test("_applyTensorFoldLive: a live-only /health marks prefill when a connection decodes nothing", () => {
+  // This engine publishes live.connections/decode and no `streams` block. A 380k-token prompt
+  // pass reports decode 0 for minutes, and the card said "not measured live" the whole time.
+  const probe = new LlmProbe({ lanIp: "192.0.2.10" }, 8888);
+  const health = {
+    status: "ok",
+    live: { connections: 2, waiting: 0, decode_tokens_per_second: 0, prefill_tokens_per_second: 0 },
+  };
+  probe._applyTensorFoldHealth(health, 2);
+  probe._applyTensorFoldLive(health);
+  assert.equal(probe.prefillActive, true);
+  assert.equal(probe.generationTps, 0);
+});
+
+test("_applyTensorFoldLive: a connection that is decoding is not marked as prefilling", () => {
+  const probe = new LlmProbe({ lanIp: "192.0.2.10" }, 8888);
+  const health = {
+    status: "ok",
+    live: { connections: 2, waiting: 0, decode_tokens_per_second: 46.5, prefill_tokens_per_second: 0 },
+  };
+  probe._applyTensorFoldHealth(health, 2);
+  probe._applyTensorFoldLive(health);
+  assert.equal(probe.prefillActive, false);
+  assert.equal(probe.generationTps, 46.5);
+});
+
+test("_applyTensorFoldLive: a build that publishes streams keeps its own prefill signal", () => {
+  const probe = new LlmProbe({ lanIp: "192.0.2.10" }, 8888);
+  const health = {
+    status: "ok",
+    streams: { decoding: 1, prefilling: 0, max: 4 },
+    live: { connections: 1, waiting: 0, decode_tokens_per_second: 0 },
+  };
+  probe._applyTensorFoldHealth(health, 2);
+  probe._applyTensorFoldLive(health);
+  assert.equal(probe.prefillActive, false);
+});
+
+/** Synthetic two-rank TensorFold metrics. */
+const TWO_RANK_METRICS = `
+tensorfold:requests_running 1
+tensorfold:kv_shard_parts 2
+tensorfold:kv_shard_part_rows 1000
+tensorfold:kv_shard_ranks 1
+tensorfold:kv_shard_part_free{part="0"} 200
+tensorfold:kv_shard_part_live_rows{part="0"} 0
+tensorfold:kv_shard_part_kept_rows{part="0"} 800
+tensorfold:kv_shard_part_twin_rows{part="0"} 0
+tensorfold:kv_shard_part_hold_rows{part="0"} 0
+tensorfold:kv_shard_part_live{part="0"} 0
+tensorfold:kv_shard_part_free{part="1"} 300
+tensorfold:kv_shard_part_live_rows{part="1"} 100
+tensorfold:kv_shard_part_kept_rows{part="1"} 600
+tensorfold:kv_shard_part_twin_rows{part="1"} 0
+tensorfold:kv_shard_part_hold_rows{part="1"} 0
+tensorfold:kv_shard_part_live{part="1"} 1
+tensorfold:spill_points{rank="0"} 3
+tensorfold:spill_points{rank="1"} 3
+tensorfold:spill_blocks{rank="0"} 10
+tensorfold:spill_blocks{rank="1"} 10
+tensorfold:spill_stored_bytes{rank="0"} 100
+tensorfold:spill_stored_bytes{rank="1"} 120
+tensorfold:spill_cap_bytes{rank="0"} 1024
+tensorfold:spill_cap_bytes{rank="1"} 1024
+tensorfold:spill_disk_free_bytes{rank="0"} 500
+tensorfold:spill_disk_free_bytes{rank="1"} 480
+tensorfold:spill_staging_bytes{rank="0"} 0
+tensorfold:spill_staging_bytes{rank="1"} 0
+tensorfold:spill_writes_committed{rank="0"} 10
+tensorfold:spill_writes_committed{rank="1"} 10
+tensorfold:spill_writes_failed{rank="0"} 0
+tensorfold:spill_writes_failed{rank="1"} 0
+tensorfold:spill_read_bytes{rank="0"} 2
+tensorfold:spill_read_bytes{rank="1"} 3
+tensorfold:kv_shard_rank_prompt_fetches{rank="0"} 20
+tensorfold:kv_shard_rank_prompt_bytes{rank="0"} 8
+tensorfold:kv_shard_rank_fetch_rounds{rank="0"} 40
+tensorfold:kv_shard_rank_copies{rank="0"} 1
+tensorfold:kv_shard_rank_transfers_failed{rank="0"} 0
+tensorfold:kv_shard_carries 2
+tensorfold:kv_shard_moves 1
+tensorfold:kv_shard_moved_tokens 400
+tensorfold:kv_shard_prompt_bytes 8
+tensorfold:kv_shard_fetch_rounds 40
+tensorfold:kv_shard_copies 1
+tensorfold:kv_shard_transfers_failed 0
+tensorfold:kv_shard_refused_no_target 5
+tensorfold:pair_failed 0
+tensorfold:pair_busy_ms 18
+tensorfold:pair_stall_ms 120000
+tensorfold:pair_stalled 0
+tensorfold:pair_broken 0
+`;
+
+test("_applyTensorFoldMetrics: both ranks are reported with KV parts, spill tiers and pair health", async () => {
+  const probe = new LlmProbe({ lanIp: "192.0.2.10" }, 8888);
+  probe.backendType = "tensorfold";
+  probe._fetch = async () => ({ ok: true, text: async () => TWO_RANK_METRICS });
+  await probe._applyTensorFoldMetrics(2);
+  const cluster = probe.cluster;
+  assert.ok(cluster);
+  assert.equal(cluster.parts, 2);
+  assert.equal(cluster.partRows, 1000);
+  assert.equal(cluster.ranksReported, 1);
+  assert.equal(cluster.partStats.length, 2);
+  const part1 = cluster.partStats.find((p) => p.id === "1");
+  assert.equal(part1.freeRows, 300);
+  assert.equal(part1.liveRows, 100);
+  assert.equal(part1.keptRows, 600);
+  assert.equal(part1.liveStreams, 1);
+  assert.equal(cluster.ranks.length, 2);
+  const rank0 = cluster.ranks.find((r) => r.id === "0");
+  assert.equal(rank0.storedBytes, 100);
+  assert.equal(rank0.capacityBytes, 1024);
+  assert.equal(rank0.diskFreeBytes, 500);
+  assert.equal(rank0.writesCommitted, 10);
+  assert.equal(rank0.promptBytes, 8);
+  assert.equal(rank0.fetchRounds, 40);
+  const rank1 = cluster.ranks.find((r) => r.id === "1");
+  assert.equal(rank1.storedBytes, 120);
+  assert.equal(rank1.readBytes, 3);
+  assert.equal(rank1.promptBytes, null);
+  assert.equal(cluster.pair.stalled, false);
+  assert.equal(cluster.pair.broken, false);
+  assert.equal(cluster.pair.busyMs, 18);
+  assert.equal(cluster.pair.stallMs, 120000);
+  assert.equal(cluster.transfer.carries, 2);
+  assert.equal(cluster.transfer.promptBytes, 8);
+  assert.equal(cluster.transfer.fetchRounds, 40);
+  assert.equal(cluster.transfer.copies, 1);
+  assert.equal(cluster.transfer.transfersFailed, 0);
+  assert.equal(cluster.transfer.refusedNoTarget, 5);
+  assert.equal(probe._getSnapshot().cluster.parts, 2);
+});
+
+test("_applyTensorFoldMetrics: a single-rank scrape leaves cluster null", async () => {
+  const probe = new LlmProbe({ lanIp: "192.0.2.10" }, 8888);
+  probe._fetch = async () => ({ ok: true, text: async () => "tensorfold:requests_running 1" });
+  await probe._applyTensorFoldMetrics(2);
+  assert.equal(probe.cluster, null);
+});
+
+test("_applyTensorFoldMetrics: a failed scrape clears the previous cluster reading", async () => {
+  const probe = new LlmProbe({ lanIp: "192.0.2.10" }, 8888);
+  probe._fetch = async () => ({ ok: true, text: async () => TWO_RANK_METRICS });
+  await probe._applyTensorFoldMetrics(2);
+  assert.ok(probe.cluster);
+  probe._fetch = async () => ({ ok: false, status: 500, text: async () => "" });
+  await probe._applyTensorFoldMetrics(2);
+  assert.equal(probe.cluster, null);
 });

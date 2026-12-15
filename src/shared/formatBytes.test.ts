@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { formatBytes, formatBytesPerSec, formatDiskSize, formatGb, formatMb } from "./formatBytes";
+import { formatBytes, formatBytesDecimal, formatBytesPerSec, formatDiskSize, formatGb, formatKvTokens, formatMb } from "./formatBytes";
+
+describe("formatKvTokens", () => {
+  it("compacts KV pool counts the way the tile and the history corner print them", () => {
+    expect(formatKvTokens(883552)).toBe("884k");
+    expect(formatKvTokens(6_291_456)).toBe("6.3M");
+    expect(formatKvTokens(2_101_248)).toBe("2.1M");
+    expect(formatKvTokens(1433)).toBe("1.4k");
+    expect(formatKvTokens(512)).toBe("512");
+  });
+});
 
 describe("formatBytesPerSec", () => {
   it("rolls 1024.0 of a unit into the next unit", () => {
@@ -80,5 +90,23 @@ describe("formatBytes", () => {
     expect(formatBytes(undefined)).toBe("\u2014");
     expect(formatBytes(-1)).toBe("\u2014");
     expect(formatBytes(Number.NaN)).toBe("\u2014");
+  });
+});
+
+describe("formatBytesDecimal", () => {
+  it("formats physical drive capacities in decimal (SI) units", () => {
+    expect(formatBytesDecimal(4000787030016)).toBe("4.0 TB");
+    expect(formatBytesDecimal(512110190592)).toBe("512 GB");
+    expect(formatBytesDecimal(1000204886016)).toBe("1.0 TB");
+    expect(formatBytesDecimal(18000207937536)).toBe("18.0 TB");
+    expect(formatBytesDecimal(500)).toBe("500 B");
+    expect(formatBytesDecimal(999_999_999_999)).toBe("1.0 TB");
+  });
+
+  it("shows a dash for unknown or invalid sizes", () => {
+    expect(formatBytesDecimal(null)).toBe("\u2014");
+    expect(formatBytesDecimal(undefined)).toBe("\u2014");
+    expect(formatBytesDecimal(-1)).toBe("\u2014");
+    expect(formatBytesDecimal(Number.NaN)).toBe("\u2014");
   });
 });
