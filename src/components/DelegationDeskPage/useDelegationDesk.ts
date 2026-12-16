@@ -102,13 +102,17 @@ export function useDelegationDesk(unitNames: Record<string, string>) {
     setAnnouncement(text);
     refreshAfterWrite();
   };
+  const failWrite = (key: string, state: WriteState, text: string, unknown: boolean) => {
+    settle(key, state);
+    setAnnouncement(text);
+    if (unknown) refreshAfterWrite();
+  };
   const refuse = (route: DeskRoute, err: unknown) => {
-    const text = outcomeUnknown(err)
+    const unknown = outcomeUnknown(err);
+    const text = unknown
       ? `${trimStop(message(err))}. Showing the desk's current value.`
       : `${trimStop(message(err))}. ${routeName(route, unitNames)} stays at ${route.budget}.`;
-    settle(route.key, { error: text });
-    setAnnouncement(text);
-    if (outcomeUnknown(err)) refreshAfterWrite();
+    failWrite(route.key, { error: text }, text, unknown);
   };
 
   const actions: EditActions = {
@@ -155,9 +159,7 @@ export function useDelegationDesk(unitNames: Record<string, string>) {
           const prError = unknown
             ? `Couldn't confirm the PR: ${trimStop(message(err))}. Showing the desk's current state.`
             : `Couldn't open the PR: ${trimStop(message(err))}. The override still expires on time.`;
-          settle(route.key, { prError });
-          setAnnouncement(prError);
-          if (unknown) refreshAfterWrite();
+          failWrite(route.key, { prError }, prError, unknown);
         });
     },
   };

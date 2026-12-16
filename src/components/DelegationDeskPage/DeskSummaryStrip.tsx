@@ -19,7 +19,7 @@ export function DeskSummaryStrip({ metrics }: { metrics: ReturnType<typeof deskS
       </div>
       <div>
         Tightest cloud quota
-        <strong className={tightest && tightest.window.remaining <= QUOTA_CUTOFF ? "dd-warn" : undefined}>
+        <strong className={tightest && tightest.window.remaining < QUOTA_CUTOFF ? "dd-warn" : undefined}>
           {tightest ? `${Math.round(tightest.window.remaining)}%` : "—"}
         </strong>
         <span>{tightest ? `${tightest.provider} · ${tightest.window.name}` : "Unconfirmed"} · {QUOTA_CUTOFF}% threshold</span>

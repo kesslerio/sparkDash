@@ -76,7 +76,7 @@ export function MobileTabBar({ sparks, activeId, onSelect, onAdd, onOpenSettings
     <button
       key={id}
       type="button"
-      className={`rail-item ${compact ? "rail-item--compact" : ""} ${id === DELEGATION_DESK_ID ? "dd-nav" : ""} ${activeId === id ? "is-active" : ""}`}
+      className={`rail-item ${compact ? "rail-item--compact" : ""} ${activeId === id ? "is-active" : ""}`}
       onClick={() => {
         setSheet(false);
         onSelect(id);

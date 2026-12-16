@@ -1,8 +1,3 @@
-.dd-nav.rail-item.is-active {
-  box-shadow: none;
-  color: color-mix(in srgb, var(--color-accent-text) 78%, var(--color-text));
-  background: var(--color-accent-soft);
-}
 .dd-page {
   container: desk / inline-size;
   color: var(--color-text);
@@ -13,11 +8,10 @@
 }
 .dd-page h1 { font-size: 26px; font-weight: 650; letter-spacing: -.035em; }
 .dd-page h3, .dd-trial__title { font-size: 14px; font-weight: 600; }
-.dd-page code, .dd-num, .dd-summary strong {
+.dd-page code, .dd-num {
   font-size: 12px;
 }
 .dd-page svg { flex: none; }
-.dd-page :is(button, summary) { cursor: pointer; }
 .dd-page :focus-visible { outline: 2px solid var(--color-info); outline-offset: 2px; }
 .dd-page :disabled { color: var(--color-muted); cursor: not-allowed; }
 .dd-page [aria-disabled="true"] { cursor: progress; }

@@ -456,6 +456,40 @@ describe("DelegationDeskPage reading", () => {
     expect(container.querySelector(".dd-waits summary")?.textContent).toBe("1 request waiting for a delegate slot");
     expect(container.querySelector(".dd-waits .dd-trunc")?.getAttribute("title")).toBe(long);
   });
+
+  it("treats exactly 10% remaining quota as Room and strictly below 10% as Low quota", async () => {
+    const withQuota = (pct: number) => snapshot({
+      routes: [
+        {
+          key: "codex-main", provider: "Codex", model: "gpt-6.3-astra", budget: 2, load: 1, live: [],
+          signals: { zeppola: { kind: "quota", state: "room", age: 5, detail: "", windows: [{ name: "weekly", remaining: pct, resets_at: NOW() + 3600 }] } },
+        },
+      ],
+    });
+    const atTen = await renderDesk(withQuota(10));
+    expect(row(atTen.container, "codex-main").querySelector(".dd-pill")?.textContent).toBe("Room");
+    expect(atTen.container.querySelector(".dd-summary .dd-warn")).toBeNull();
+    act(() => atTen.root.unmount());
+
+    const belowTen = await renderDesk(withQuota(9));
+    expect(row(belowTen.container, "codex-main").querySelector(".dd-pill")?.textContent).toBe("Low quota");
+    expect(belowTen.container.querySelector(".dd-summary .dd-warn")?.textContent).toBe("9%");
+  });
+
+  it("keeps the ticking last-good-reading age outside the unreachable status live region", async () => {
+    vi.useFakeTimers();
+    try {
+      const { container } = await renderDesk();
+      fetchDesk.mockRejectedValueOnce(new Error("desk offline"));
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      const liveRegion = container.querySelector('.dd-note--bad [role="status"]');
+      expect(liveRegion?.textContent).toContain("desk offline");
+      expect(liveRegion?.textContent).not.toMatch(/Showing the last good reading/);
+      expect(container.querySelector(".dd-note--bad")?.textContent).toMatch(/Showing the last good reading/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 

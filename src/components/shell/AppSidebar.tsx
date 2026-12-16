@@ -384,7 +384,7 @@ export function AppSidebar({
           {showDelegationDesk ? (
             <a
               href={idToPath(DELEGATION_DESK_ID)}
-              className={`rail-item dd-nav ${activeId === DELEGATION_DESK_ID ? "is-active" : ""}`}
+              className={`rail-item ${activeId === DELEGATION_DESK_ID ? "is-active" : ""}`}
               onClick={inApp(() => onSelect(DELEGATION_DESK_ID))}
               aria-current={activeId === DELEGATION_DESK_ID ? "page" : undefined}
             >

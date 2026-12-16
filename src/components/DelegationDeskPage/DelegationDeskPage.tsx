@@ -3,12 +3,13 @@ import { useTranslation } from "react-i18next";
 import type { DelegationDeskStatus, DeskHost } from "../../api/types";
 import { ChevronDownIcon, ChevronRightIcon, SearchIcon } from "../ui/icons";
 import { DeskOutcomesView } from "./DeskOutcomesView";
-import { DeskRouteDetail, lastUse } from "./DeskRouteDetail";
+import { DeskRouteDetail } from "./DeskRouteDetail";
 import { DeskSummaryStrip } from "./DeskSummaryStrip";
 import { POLL_MS, useDelegationDesk, type EditActions, type WriteState } from "./useDelegationDesk";
 import {
-  QUOTA_CUTOFF, ago, deskReadings, deskSummaryMetrics, matchesRouteQuery, otherModels, plural, prIsOpen,
-  quietSources, routeName, routeNeedsAttention, timeLeft, type DeskReading, type OtherModel,
+  QUOTA_CUTOFF, ROUTE_GROUPS, ago, deskReadings, deskSummaryMetrics, lastUse, matchesRouteQuery,
+  otherModels, plural, prIsOpen, quietSources, routeNeedsAttention, timeLeft,
+  type DeskReading, type OtherModel,
 } from "./delegationDesk";
 
 /** Off-route models whose provider has no shared allowance. Hidden when there are none. */
@@ -104,7 +105,7 @@ function QuotaCell({ reading, nowSec }: { reading: DeskReading; nowSec: number }
   const pct = Math.round(window.remaining);
   return (
     <>
-      <div className={window.remaining <= QUOTA_CUTOFF ? "dd-warn" : "dd-good"}>
+      <div className={window.remaining < QUOTA_CUTOFF ? "dd-warn" : "dd-good"}>
         <b>{pct}%</b>
         <span className="dd-qbar" aria-hidden="true"><i style={{ width: `${Math.max(0, Math.min(pct, 100))}%` }} /><b /></span>
       </div>
@@ -113,13 +114,10 @@ function QuotaCell({ reading, nowSec }: { reading: DeskReading; nowSec: number }
   );
 }
 
-const groups = ["Local Machines", "Shared Cloud Pools", "Independent"] as const;
-
-function Ledger({ rows, data, nowSec, unitNames, others, editable, io, actions }: {
+function Ledger({ rows, data, nowSec, others, editable, io, actions }: {
   rows: DeskReading[];
   data: DelegationDeskStatus;
   nowSec: number;
-  unitNames: Record<string, string>;
   others: OtherModel[];
   editable: boolean;
   io: Record<string, WriteState>;
@@ -127,7 +125,7 @@ function Ledger({ rows, data, nowSec, unitNames, others, editable, io, actions }
 }) {
   const [query, setQuery] = useState("");
   const [expanded, setExpanded] = useState<string | null>(null);
-  const matching = rows.filter(({ route }) => matchesRouteQuery(route, query, unitNames));
+  const matching = rows.filter((row) => matchesRouteQuery(row, query));
   const filters = {
     All: matching,
     Local: matching.filter((r) => r.machine),
@@ -167,7 +165,7 @@ function Ledger({ rows, data, nowSec, unitNames, others, editable, io, actions }
                   <th key={title} scope="col">{title}</th>)}
               </tr>
             </thead>
-            {groups.map((group) => {
+            {ROUTE_GROUPS.map((group) => {
               const members = visible.filter((r) => r.group === group);
               if (!members.length) return null;
               return (
@@ -202,7 +200,7 @@ function Ledger({ rows, data, nowSec, unitNames, others, editable, io, actions }
                         {open && (
                           <tr id="dd-details">
                             <td colSpan={5}>
-                              <DeskRouteDetail reading={row} name={routeName(route, unitNames)} data={data} others={others}
+                              <DeskRouteDetail reading={row} data={data} others={others}
                                 editable={editable} io={io[route.key] ?? {}} actions={actions} nowSec={nowSec} />
                             </td>
                           </tr>
@@ -228,10 +226,10 @@ export function DelegationDeskPage({ unitNames = {} }: { unitNames?: Record<stri
   const [tab, setTab] = useState(0);
   const [, tick] = useState(0);
   useEffect(() => {
-    if (!error) return;
+    if (!error || lastGoodMs == null) return;
     const timer = window.setInterval(() => tick((n) => n + 1), 1000);
     return () => window.clearInterval(timer);
-  }, [error]);
+  }, [error, lastGoodMs]);
 
   const now = Date.now();
   const elapsed = lastGoodMs == null ? 0 : (now - lastGoodMs) / 1000;
@@ -254,10 +252,12 @@ export function DelegationDeskPage({ unitNames = {} }: { unitNames?: Record<stri
         </div>
       </header>
       {error && (
-        <div className="dd-note dd-note--bad" role="status">
-          <strong>{error}</strong>
+        <div className="dd-note dd-note--bad">
+          <div role="status">
+            <strong>{error}</strong>
+            <p>Agents fail open and dispatch without desk checks. Editing is disabled until the desk reconnects.</p>
+          </div>
           <p>{data ? `Showing the last good reading from ${ago(elapsed)}.` : "No reading yet."} Retrying every {POLL_MS / 1000} s.</p>
-          <p>Agents fail open and dispatch without desk checks. Editing is disabled until the desk reconnects.</p>
         </div>
       )}
       {!data && !error && <p role="status">Loading the delegation desk…</p>}
@@ -280,7 +280,7 @@ export function DelegationDeskPage({ unitNames = {} }: { unitNames?: Record<stri
           </div>
           <section id="dd-panel-0" role="tabpanel" aria-labelledby="dd-tab-0" hidden={tab !== 0}>
             <DeskSummaryStrip metrics={metrics} />
-            <Ledger rows={rows} data={data} nowSec={nowSec} unitNames={unitNames}
+            <Ledger rows={rows} data={data} nowSec={nowSec}
               editable={editable && tab === 0} io={io} actions={actions} others={others} />
             <footer className="dd-footer">
               <p>Unconfirmed signals do not block dispatch. Model activity is separate from held slots.</p>

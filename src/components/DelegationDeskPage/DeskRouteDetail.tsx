@@ -2,10 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import type { DelegationDeskStatus, DeskClaim, DeskHost, DeskOverride, DeskQuotaWindow, DeskRoute } from "../../api/types";
 import { ChevronDownIcon, ExternalLinkIcon, MinusIcon, PlusIcon } from "../ui/icons";
 import {
-  OVERRIDE_HOURS, QUOTA_CUTOFF, ago, allowanceModels, cloudHeading, plural, prIsOpen,
-  rosterBudget, routeActivity, safePrUrl, timeLeft, windowName, type OtherModel, type RouteActivity,
+  OVERRIDE_HOURS, QUOTA_CUTOFF, ago, allowanceModels, cloudHeading, lastUse, plural, prIsOpen,
+  rosterBudget, routeActivity, safePrUrl, since, timeLeft, windowName,
+  type DeskReading, type OtherModel, type RouteActivity,
 } from "./delegationDesk";
-import type { DeskReading } from "./delegationDesk";
 import type { EditActions, WriteState } from "./useDelegationDesk";
 
 function Stepper({ name, value, max, busy, locked, onStep }: {
@@ -239,19 +239,6 @@ function QuotaBar({ label, window: w, nowSec }: { label: string; window: DeskQuo
   );
 }
 
-/** "now", "14m ago", "3h ago", "2d ago": short enough for a narrow column. */
-function since(seconds: number): string {
-  if (seconds < 60) return "now";
-  if (seconds < 3_600) return `${Math.floor(seconds / 60)}m ago`;
-  if (seconds < 86_400) return `${Math.floor(seconds / 3_600)}h ago`;
-  return `${Math.floor(seconds / 86_400)}d ago`;
-}
-
-export function lastUse(entry: { running: number; last_seen: number | null }, nowSec: number): string {
-  if (entry.running) return `${entry.running} running`;
-  return entry.last_seen != null ? since(nowSec - entry.last_seen) : "not used";
-}
-
 /**
  * What the route's models are doing, read from the hub log (Claude) or each host's
  * sessions (Codex, Antigravity): native subagents and sessions outside T3 included.
@@ -331,17 +318,16 @@ function QuotaBlock({ reading, nowSec }: { reading: DeskReading; nowSec: number 
   return <div className="dd-row"><span className="dd-k">Quota</span><span className="dd-v dd-unknown">not reported</span></div>;
 }
 
-export function DeskRouteDetail({ reading, data, name, nowSec, others, editable, io, actions }: {
+export function DeskRouteDetail({ reading, data, nowSec, others, editable, io, actions }: {
   reading: DeskReading;
   data: DelegationDeskStatus;
-  name: string;
   nowSec: number;
   others: OtherModel[];
   editable: boolean;
   io: WriteState;
   actions: EditActions;
 }) {
-  const { route, machine, peers, shared, claims, override, explanation } = reading;
+  const { route, name, machine, peers, shared, claims, override, explanation } = reading;
   const activity = routeActivity(route, data.model_activity);
   const also = allowanceModels(route.provider, others);
   const interactive = route.live?.filter((d) => d.kind === "interactive").length;
