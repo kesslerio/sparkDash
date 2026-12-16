@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "./styles/delegationDesk.css";
 
 /* ─── Design tokens ─────────────────────────────────────── */
 /* Four themes share one token set. Dark is the default (set on <html>).
@@ -357,7 +358,8 @@ input:disabled {
 }
 
 /* ─── Mono-spaced tabular numbers for metrics ──────────── */
-.font-tabular {
+.font-tabular,
+.dd-page :is(.dd-num, .dd-summary strong, code) {
   font-variant-numeric: tabular-nums;
   font-family: "Geist Mono Variable", "Geist Mono", "JetBrains Mono", ui-monospace, monospace;
 }

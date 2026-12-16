@@ -21,9 +21,9 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import type { AuthMode, SparkSnapshot } from "../../api/types";
 import { isWorkerSpark } from "../../api/sparkRole";
-import { ACTIVITY_ID, API_KEYS_ID, benchId, COST_ID, ENERGY_ID, idToPath, KIOSK_ID, LLM_SERVERS_ID, llmServerIdOf, OVERVIEW_ID, SHOWCASE_ID, STORAGE_ID, TEMPS_ID, TOKENS_ID, TRAINING_ID } from "../../constants";
+import { ACTIVITY_ID, API_KEYS_ID, benchId, COST_ID, DELEGATION_DESK_ID, ENERGY_ID, idToPath, KIOSK_ID, LLM_SERVERS_ID, llmServerIdOf, OVERVIEW_ID, SHOWCASE_ID, STORAGE_ID, TEMPS_ID, TOKENS_ID, TRAINING_ID } from "../../constants";
 import { NAV_BENCH_TYPES, benchNavActive } from "../bench/benchCatalog";
-import { BoltIcon, BotIcon, ChevronDownIcon, CoinsIcon, DiskIcon, ExpandIcon, GearIcon, GithubIcon, GlobeIcon, GridIcon, KeyIcon, ListIcon, PanelLeftIcon, PlusIcon, SearchIcon, TerminalIcon, ThermometerIcon, TokensIcon, XLogoIcon } from "../ui/icons";
+import { BoltIcon, BotIcon, ChevronDownIcon, CoinsIcon, DiskIcon, ExpandIcon, GearIcon, GithubIcon, GlobeIcon, GridIcon, KeyIcon, ListIcon, DelegationIcon, PanelLeftIcon, PlusIcon, SearchIcon, TerminalIcon, ThermometerIcon, TokensIcon, XLogoIcon } from "../ui/icons";
 import { OpenAccessChip } from "../OpenAccessChip";
 import { ThemeSwitch } from "../ThemeSwitch";
 import { isThrottling, railSubLabel } from "./sparkSummary";
@@ -51,6 +51,7 @@ interface AppSidebarProps {
   showApiKeys?: boolean;
   /** Server-controlled training progress capability. */
   showTraining?: boolean;
+  showDelegationDesk?: boolean;
   /** Upstream version to offer when it is newer than the running one. */
   updateVersion?: string | null;
   /** Reopens the update notice. */
@@ -191,6 +192,7 @@ export function AppSidebar({
   onCollapse,
   showApiKeys = false,
   showTraining = false,
+  showDelegationDesk = false,
   updateVersion = null,
   onOpenUpdate,
 }: AppSidebarProps) {
@@ -379,6 +381,17 @@ export function AppSidebar({
             <BotIcon className="h-4 w-4" />
             <span className="rail-item__name">{t("nav.llmServers")}</span>
           </a>
+          {showDelegationDesk ? (
+            <a
+              href={idToPath(DELEGATION_DESK_ID)}
+              className={`rail-item dd-nav ${activeId === DELEGATION_DESK_ID ? "is-active" : ""}`}
+              onClick={inApp(() => onSelect(DELEGATION_DESK_ID))}
+              aria-current={activeId === DELEGATION_DESK_ID ? "page" : undefined}
+            >
+              <DelegationIcon className="h-4 w-4" />
+              <span className="rail-item__name">{t("nav.delegationDesk")}</span>
+            </a>
+          ) : null}
           <a
             href={idToPath(COST_ID)}
             className={`rail-item ${activeId === COST_ID ? "is-active" : ""}`}

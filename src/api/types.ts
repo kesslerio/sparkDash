@@ -1710,6 +1710,9 @@ export interface DeskRoute {
   budget: number | null;
   /** The budget in delegation.md. */
   roster_budget?: number | null;
+  /** A shared slot ceiling, independent of each route's individual budget. */
+  shared_pool?: string | null;
+  pool_limit?: number | null;
   /** Live delegates plus outstanding claims. */
   load: number;
   live: DeskDelegate[];
@@ -1926,7 +1929,7 @@ export interface Settings {
   density: "comfortable" | "compact";
   /** Overview Fleet Energy card. Off by default. */
   showFleetEnergy: boolean;
-  /** Overview delegation desk panel. Off by default; while off it makes no requests. */
+  /** Dedicated Delegation Desk page. Off by default; while off it makes no requests. */
   showDelegationDesk?: boolean;
   /** Overview active fleet exceptions strip. Off by default. */
   showFleetExceptions: boolean;

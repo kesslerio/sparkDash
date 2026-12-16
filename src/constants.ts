@@ -14,6 +14,7 @@ export const COST_ID = "__cost__";
 export const KIOSK_ID = "__kiosk__";
 /** Opt-in API Keys page (Settings → API Keys); only reachable while that setting is on. */
 export const API_KEYS_ID = "__apikeys__";
+export const DELEGATION_DESK_ID = "__delegation_desk__";
 /** Read-only JSON training progress; present only when the server capability is enabled. */
 export const TRAINING_ID = "__training__:json";
 /** Benchmark pages: the active id is this prefix + the benchmark type (decode, tool-eval, …). */
@@ -44,6 +45,7 @@ const FIXED_PATHS: Record<string, string> = {
   [KIOSK_ID]: "/kiosk",
   [API_KEYS_ID]: "/api-keys",
   [LLM_SERVERS_ID]: "/llm",
+  [DELEGATION_DESK_ID]: "/delegation-desk",
   [TRAINING_ID]: "/training",
 };
 
