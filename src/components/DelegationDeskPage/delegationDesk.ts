@@ -6,17 +6,12 @@ import type {
   DeskQuotaWindow,
   DeskRoute,
   DeskSignal,
-  DeskTrialArm,
-  DeskTrialVerdict,
-  DeskTrialVerdictResult,
 } from "../../api/types";
 
 /** How long a budget override lasts at the desk before it expires. */
 export const OVERRIDE_HOURS = 4;
 /** The desk treats a cloud route as full below this percent left on any window. */
 export const QUOTA_CUTOFF = 10;
-/** Minimum tasks per arm before a c8 trial arm is large enough to judge. */
-export const TRIAL_MIN_PER_ARM = 5;
 
 export const plural = (n: number, one: string, many = `${one}s`) => (n === 1 ? one : many);
 
@@ -40,68 +35,66 @@ export function ago(seconds: number | null | undefined): string {
   return `${Math.round(seconds / 60)} min ago`;
 }
 
+/** "now", "14m ago", "3h ago", "2d ago": short enough for a narrow column. */
+export function since(seconds: number): string {
+  if (seconds < 60) return "now";
+  if (seconds < 3_600) return `${Math.floor(seconds / 60)}m ago`;
+  if (seconds < 86_400) return `${Math.floor(seconds / 3_600)}h ago`;
+  return `${Math.floor(seconds / 86_400)}d ago`;
+}
+
+export function lastUse(entry: { running: number; last_seen: number | null }, nowSec: number): string {
+  if (entry.running) return `${entry.running} running`;
+  return entry.last_seen != null ? since(nowSec - entry.last_seen) : "not used";
+}
+
 /** The model id without its endpoint prefix: "qualitycorp-oq/DeepSeek-V4" → "DeepSeek-V4". */
-export function shortModel(model: string): string {
+function shortModel(model: string): string {
   const slash = model.lastIndexOf("/");
   return slash >= 0 ? model.slice(slash + 1) : model;
 }
 
-/** Local routes report sparkDash saturation; everything else is judged on quota. */
 /**
  * Local means a machine sparkDash measures. A route the desk reads saturation for but
  * maps to no unit (a hosted subscription such as OpenCode Go, or Terra) is cloud.
  * An older desk sends no `unit` field at all, and its saturation routes stay local.
  */
-export function isLocal(route: DeskRoute): boolean {
+function isLocal(route: DeskRoute): boolean {
   return route.signal?.kind === "saturation" && route.signal.unit !== null;
 }
 
-/** Providers whose routes draw on one shared allowance and share a column. */
-const SHARED_ALLOWANCE = new Set(["Codex", "Claude", "Antigravity"]);
+const SHARED_ALLOWANCE = new Set(["Codex", "Claude", "Antigravity", "Cursor"]);
 
-export interface Allowance {
-  key: string;
-  /** The column title: the provider for a shared allowance, else the route's own name. */
-  title: string;
-  sub: string;
-  routes: DeskRoute[];
-  /** The route whose quota reading speaks for the whole allowance. */
-  quotaRoute: DeskRoute;
+export const ROUTE_GROUPS = ["Local Machines", "Shared Cloud Pools", "Independent"] as const;
+export type RouteGroup = (typeof ROUTE_GROUPS)[number];
+
+function routeGroup(route: DeskRoute): RouteGroup {
+  if (isLocal(route)) return "Local Machines";
+  return SHARED_ALLOWANCE.has(route.provider) || route.shared_pool ? "Shared Cloud Pools" : "Independent";
 }
 
-const hasQuota = (route: DeskRoute) =>
-  route.signal?.kind === "quota" || Object.values(route.signals ?? {}).some((s) => s?.kind === "quota");
+export function matchesRouteQuery(reading: Pick<DeskReading, "route" | "name">, query: string) {
+  const { route, name } = reading;
+  return [route.key, route.name, name, route.provider, route.model, ...(route.models ?? [])]
+    .join(" ").toLowerCase().includes(query.trim().toLowerCase());
+}
 
-/** Cloud routes grouped by what runs out together, in the desk's route order. */
-export function allowances(routes: DeskRoute[]): Allowance[] {
-  const groups: Allowance[] = [];
+/** Resolve the shared quota before filtering. A search may hide the route carrying it. */
+function allowances(routes: DeskRoute[]) {
+  const groups = new Map<string, DeskRoute[]>();
   for (const route of routes) {
-    const shared = SHARED_ALLOWANCE.has(route.provider);
-    const key = shared ? `provider:${route.provider}` : `route:${route.key}`;
-    const group = groups.find((g) => g.key === key);
-    if (group) {
-      group.routes.push(route);
-      if (!hasQuota(group.quotaRoute) && hasQuota(route)) group.quotaRoute = route;
-      continue;
-    }
-    groups.push({ key, title: "", sub: "", routes: [route], quotaRoute: route });
+    const key = route.shared_pool ? `pool:${route.shared_pool}`
+      : routeGroup(route) === "Shared Cloud Pools" ? `provider:${route.provider}` : `route:${route.key}`;
+    const group = groups.get(key) ?? [];
+    group.push(route);
+    groups.set(key, group);
   }
-  for (const group of groups) {
-    if (group.key.startsWith("provider:")) {
-      // Named for the allowance, so a status tag never squeezes a long model name.
-      group.title = group.routes[0].provider;
-      group.sub = group.routes.map((r) => cloudHeading(r).title).join(" + ");
-    } else {
-      const heading = cloudHeading(group.routes[0]);
-      group.title = heading.title;
-      group.sub = heading.sub;
-    }
-  }
-  // Shared allowances first; a lone route without one fills the last row.
-  return [...groups.filter((g) => g.key.startsWith("provider:")), ...groups.filter((g) => !g.key.startsWith("provider:"))];
+  return [...groups.values()].map((routes) => ({
+    routes,
+    quotaRoute: routes.find((r) => r.signal?.kind === "quota" || Object.values(r.signals ?? {}).some((s) => s.kind === "quota")) ?? routes[0],
+  }));
 }
 
-/** Display name: a local route is named after its sparkDash unit, a cloud route after its model. */
 export function routeName(route: DeskRoute, unitNames: Record<string, string> = {}): string {
   const unit = route.signal?.unit;
   if (isLocal(route) && unit) return unitNames[unit] ?? unit;
@@ -194,8 +187,8 @@ export interface Verdict {
  */
 export function slotVerdict(load: number, budget: number, reading: { state: string; confirmed: boolean; running: number | null }): Verdict {
   const free = budget - load;
-  if (reading.state === "unavailable") return { tone: "muted", text: "Server down · new work skips it" };
   if (budget === 0) return { tone: "muted", text: "Paused · running work continues, new work skips it" };
+  if (reading.state === "unavailable") return { tone: "muted", text: "Server down · new work skips it" };
   if (load > budget) return { tone: "warn", text: `${load - budget} over budget · running work continues` };
   if (reading.state === "saturated") return { tone: "warn", text: "Requests queuing · new work goes to the next route" };
   if (reading.state === "full") return { tone: "warn", text: `Under ${QUOTA_CUTOFF}% quota left · new work goes to the next route` };
@@ -217,18 +210,6 @@ export function cloudVerdict(route: DeskRoute, quotaState: string): Verdict | nu
   if (quotaState === "full") return { tone: "warn", text: `Under ${QUOTA_CUTOFF}% left · treated as full` };
   if (quotaState === "no-signal") return { tone: "muted", text: "No quota reading · not checked before dispatch" };
   return null;
-}
-
-/** Free delegate slots the desk can confirm, and the local routes it can't. */
-export function localCapacity(routes: DeskRoute[], unitNames?: Record<string, string>) {
-  let free = 0;
-  const unconfirmed: string[] = [];
-  for (const route of routes) {
-    const reading = localReading(route.signal);
-    if (!reading.confirmed) unconfirmed.push(routeName(route, unitNames));
-    else if (reading.state === "room" && route.budget != null) free += Math.max(route.budget - route.load, 0);
-  }
-  return { free, unconfirmed };
 }
 
 /** Windows still current at `nowSec`. A window without a reset time is kept as reported. */
@@ -293,7 +274,7 @@ export function quotaView(route: DeskRoute, nowSec: number): QuotaView {
       if (!seen || w.remaining < seen.remaining) lowestByName.set(w.name, w);
     }
   }
-  const ages = perHost.map((h) => finite(h.signal.age)).filter((a): a is number => a != null);
+  const ages = reporting.map((h) => finite(h.signal.age)).filter((a): a is number => a != null);
   return {
     kind: "hosts",
     state: perHost.some((h) => h.signal.state === "full") ? "full"
@@ -313,7 +294,13 @@ export function prIsOpen(override: DeskOverride | undefined): boolean {
 
 /** A PR link is only rendered for a plain https URL. */
 export function safePrUrl(url: string | undefined): string | null {
-  return typeof url === "string" && /^https:\/\/[^\s"<>]+$/.test(url) ? url : null;
+  if (typeof url !== "string" || !/^https:\/\/[^\s"<>\\]+$/.test(url)) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.hostname && !parsed.username && !parsed.password ? url : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The status with one route's override replaced by the desk's acknowledged answer. */
@@ -329,7 +316,7 @@ export function withOverride(
     ...data,
     overrides,
     routes: data.routes.map((route) =>
-      route.key === key ? { ...route, budget: override ? override.budget : rosterBudget(route) } : route
+      route.key === key ? { ...route, budget: override?.budget ?? data.overrides?.[key]?.roster ?? rosterBudget(route) } : route
     ),
   };
 }
@@ -369,7 +356,7 @@ export function routeActivity(route: DeskRoute, activity: DeskModelActivity | nu
   const use = { running: 0, peak_5m: null as number | null, requests_24h: 0, last_seen: null as number | null };
   for (const model of route.models ?? [route.model]) {
     const entry = activity.models?.[model];
-    if (!entry) continue;
+    if (!entry || entry.provider !== route.provider) continue;
     use.running += entry.running ?? 0;
     use.requests_24h += entry.requests_24h ?? 0;
     // Peaks of several ids are not additive in time; the larger is the honest floor.
@@ -406,54 +393,107 @@ export function allowanceModels(provider: string, others: OtherModel[]): OtherMo
   return SHARED_ALLOWANCE.has(provider) ? others.filter((o) => o.provider === provider) : [];
 }
 
-/** Compact label for the outcomes aggregation window, e.g. "14 d" or "24 h". */
-export function outcomeWindowLabel(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds <= 0) return "";
-  if (seconds % 86_400 === 0) return `${seconds / 86_400} d`;
-  if (seconds % 3_600 === 0) return `${seconds / 3_600} h`;
-  if (seconds % 60 === 0) return `${seconds / 60} m`;
-  return `${Math.round(seconds)} s`;
+function tightestWindow(quota: QuotaView) {
+  if (quota.kind === "hub") return quota.tightest?.window ?? null;
+  if (quota.kind === "none") return null;
+  return quota.windows.reduce((a, b) => a.remaining < b.remaining ? a : b);
 }
 
-/** Format a median rework rounds value without trailing ".0", or "—" when unavailable. */
-export function formatRounds(rounds: number | null | undefined): string {
-  const n = finite(rounds);
-  if (n == null) return "—";
-  return Number.isInteger(n) ? String(n) : String(Number(n.toFixed(1)));
-}
-
-/** Format remaining trial days, e.g. "6.5 days left", "1 day left", "0 days left". */
-export function formatDaysLeft(days: number): string {
-  const clamped = Math.max(0, Number.isFinite(days) ? days : 0);
-  const rounded = Number(clamped.toFixed(1));
-  return `${rounded} ${plural(rounded, "day")} left`;
-}
-
-/** Tag modifier for a frozen trial verdict. */
-export function trialVerdictTone(result: DeskTrialVerdictResult): "good" | "bad" | "warn" {
-  if (result === "as good") return "good";
-  if (result === "worse") return "bad";
-  return "warn";
-}
-
-function armSummary(name: string, arm: DeskTrialArm, includeMedian: boolean): string {
-  const base = `${name} ${arm.passes}/${arm.tasks} ${plural(arm.passes, "pass", "passes")}`;
-  if (!includeMedian || arm.median_rework_rounds == null) return base;
-  const med = formatRounds(arm.median_rework_rounds);
-  return `${base} (median ${med} ${plural(arm.median_rework_rounds, "round")})`;
-}
-
-/** One-line reason derived from a frozen trial verdict's arm counts. */
-export function trialVerdictReason(verdict: DeskTrialVerdict): string {
-  const { deepseek: ds, ladder: lad, result } = verdict;
-  if (result === "inconclusive") {
-    return `${armSummary("DeepSeek", ds, false)} vs ${armSummary("Ladder", lad, false)} — fewer than ${TRIAL_MIN_PER_ARM} tasks in an arm.`;
+export function deskReadings(data: DelegationDeskStatus, nowSec: number, unitNames: Record<string, string>, elapsed: number) {
+  const routes = data.routes ?? [];
+  const pools = allowances(routes.filter((r) => !isLocal(r)));
+  const poolByRoute = new Map<DeskRoute, {
+    routes: DeskRoute[];
+    quota: QuotaView;
+    window: DeskQuotaWindow | null;
+    shared: { held: number; limit: number } | null;
+  }>();
+  for (const pool of pools) {
+    const quota = quotaView(pool.quotaRoute, nowSec);
+    const window = tightestWindow(quota);
+    const limit = pool.routes.find((r) => r.pool_limit != null)?.pool_limit;
+    const held = pool.routes.reduce((sum, r) => sum + (r.load ?? NaN), 0);
+    const shared = limit != null && Number.isFinite(held) ? { held, limit } : null;
+    const entry = { routes: pool.routes, quota, window, shared };
+    for (const r of pool.routes) poolByRoute.set(r, entry);
   }
-  if (result === "as good") {
-    return `${armSummary("DeepSeek", ds, true)} matched or beat ${armSummary("Ladder", lad, true)}.`;
+  const claimsByRoute = new Map<string, NonNullable<DelegationDeskStatus["claims"]>>();
+  for (const claim of data.claims ?? []) {
+    const list = claimsByRoute.get(claim.route) ?? [];
+    list.push(claim);
+    claimsByRoute.set(claim.route, list);
   }
-  const dsRate = ds.pass_rate ?? 0;
-  const ladRate = lad.pass_rate ?? 0;
-  const why = dsRate < ladRate ? "lower pass rate" : "higher rework rounds";
-  return `${armSummary("DeepSeek", ds, true)} vs ${armSummary("Ladder", lad, true)} — ${why}; c8 stays on the ladder.`;
+  return routes.map((route) => {
+    const machine = isLocal(route) ? localReading(route.signal) : null;
+    const pool = machine ? null : poolByRoute.get(route) ?? null;
+    const quota: QuotaView = machine ? { kind: "none", state: machine.state } : (pool?.quota ?? quotaView(route, nowSec));
+    const window = machine ? null : (pool?.window ?? tightestWindow(quota));
+    const peers = pool?.routes ?? [route];
+    const shared = pool?.shared ?? null;
+    const disagreement = quota.kind === "hosts" && quota.disagreement != null;
+    const state = machine?.state ?? quota.state;
+    const low = window != null && window.remaining < QUOTA_CUTOFF;
+    const full = route.budget != null && route.load >= route.budget;
+    const saturated = state === "saturated" || (machine?.waiting ?? 0) > 0 || (route.signal?.kv_cache ?? 0) >= .95;
+    const confirmed = machine ? machine.confirmed : shared != null || (window != null && (state === "room" || state === "full"));
+    const label = route.budget === 0 ? "Paused (new work)"
+      : state === "unavailable" ? "Down"
+      : window?.remaining === 0 ? "Quota exhausted"
+      : low || state === "full" ? "Low quota"
+      : saturated ? "Saturated"
+      : full || (shared && shared.held >= shared.limit) ? "Full"
+      : disagreement ? "Disagreement"
+      : !confirmed || !Number.isFinite(route.load) ? "Unconfirmed"
+      : shared ? "Shared room" : "Room";
+    const available = label === "Room" || label === "Shared room";
+    const free = route.budget == null || !confirmed || !Number.isFinite(route.load) ? null
+      : available ? Math.max(0, route.budget - route.load) : 0;
+    const age = machine ? machine.age : quota.kind === "none" ? finite(route.signal?.age) : quota.age;
+    const verdict = !Number.isFinite(route.load) || shared ? null : machine
+      ? route.budget != null && slotVerdict(route.load, route.budget, machine)
+      : cloudVerdict(route, state);
+    return {
+      route, machine, peers, quota, window, shared, disagreement, label, available, free,
+      name: routeName(route, unitNames),
+      group: routeGroup(route), override: data.overrides?.[route.key],
+      heading: machine ? localHeading(route, unitNames) : cloudHeading(route),
+      age: age == null ? null : age + elapsed,
+      explanation: verdict && (!available && verdict.tone === "free" ? null : verdict.text),
+      claims: claimsByRoute.get(route.key) ?? [],
+      stale: route.live?.some((d) => data.hosts?.[d.host]?.state === "stale"),
+    };
+  });
+}
+
+export type DeskReading = ReturnType<typeof deskReadings>[number];
+
+export function routeNeedsAttention(reading: DeskReading) {
+  return !reading.available || Boolean(reading.override || reading.stale);
+}
+
+/** Free capacity is a lower bound. The route load already includes claims. */
+export function deskSummaryMetrics(data: DelegationDeskStatus, rows: DeskReading[]) {
+  let local: number | null = null;
+  let cloud: number | null = null;
+  let tightest: { provider: string; window: DeskQuotaWindow } | null = null;
+  const poolRoom = new Map<DeskRoute[], number>();
+  for (const { route, machine, window, free, shared, peers } of rows) {
+    if (!machine && window && (!tightest || window.remaining < tightest.window.remaining)) {
+      tightest = { provider: route.provider, window };
+    }
+    if (free == null) continue;
+    if (machine) local = (local ?? 0) + free;
+    else if (shared) {
+      const left = poolRoom.get(peers) ?? Math.max(0, shared.limit - shared.held);
+      cloud = (cloud ?? 0) + Math.min(free, left);
+      poolRoom.set(peers, Math.max(0, left - free));
+    } else cloud = (cloud ?? 0) + free;
+  }
+  const live = rows.every(({ route }) => Array.isArray(route.live)) ? rows.flatMap(({ route }) => route.live) : null;
+  const interactive = live?.filter((d) => d.kind === "interactive").length;
+  return {
+    local, cloud, tightest, free: local == null && cloud == null ? null : (local ?? 0) + (cloud ?? 0),
+    holders: live?.length, interactive, delegates: live && interactive != null ? live.length - interactive : null,
+    overrides: data.overrides && Object.keys(data.overrides).length, waiting: data.waiting?.length, claims: data.claims?.length,
+  };
 }

@@ -40,6 +40,14 @@ export function DiskIcon({ className }: IconProps) {
   );
 }
 
+export function DelegationIcon({ className }: IconProps) {
+  return (
+    <svg {...baseProps(className)}>
+      <path d="M3 4h7v6H3z M14 14h7v6h-7z M10 7h7v7 M7 10v7h7" />
+    </svg>
+  );
+}
+
 export function NetworkIcon({ className }: IconProps) {
   return (
     <svg {...baseProps(className)}>

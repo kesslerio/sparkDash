@@ -1,5 +1,5 @@
 import { act } from "react";
-import { TRAINING_ID } from "../../constants";
+import { DELEGATION_DESK_ID, TRAINING_ID } from "../../constants";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppSidebar, RAIL_KEYBOARD_CODES, markRailDrop } from "./AppSidebar";
 import { MobileTabBar } from "./MobileTabBar";
@@ -44,6 +44,18 @@ describe("CommandPalette", () => {
 });
 
 describe("AppSidebar", () => {
+  it("shows the opt-in desk immediately after LLM Servers and selects it in-app", () => {
+    const props = { sparks: [], activeId: DELEGATION_DESK_ID, onSelect: vi.fn(), onAdd: vi.fn(), onOpenSettings: vi.fn(), onOpenSearch: vi.fn(), connected: true };
+    const { container, root } = render(<AppSidebar {...props} />);
+    expect(container.querySelector('a[href="/delegation-desk"]')).toBeNull();
+    act(() => root.render(<AppSidebar {...props} showDelegationDesk />));
+    const desk = container.querySelector<HTMLAnchorElement>('a[href="/llm"] + a[href="/delegation-desk"]')!;
+    expect(desk.textContent).toBe("Delegation Desk");
+    expect(desk.getAttribute("aria-current")).toBe("page");
+    act(() => desk.click());
+    expect(props.onSelect).toHaveBeenCalledWith(DELEGATION_DESK_ID);
+  });
+
   it("keeps Quality compare out of the rail and highlights Quality while its compare sub-page is open", () => {
     const { container } = render(
       <AppSidebar
@@ -269,6 +281,21 @@ describe("CommandPalette accessibility", () => {
 describe("MobileTabBar sheet", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
+
+  it("gates the desk in Stats and marks Stats current on the desk page", () => {
+    const props = { sparks: [], activeId: DELEGATION_DESK_ID, onSelect: vi.fn(), onAdd: vi.fn(), onOpenSettings: vi.fn() };
+    const { container, root } = render(<MobileTabBar {...props} />);
+    const stats = [...container.querySelectorAll("button")].find((b) => b.textContent === "Stats")!;
+    const entry = () => [...document.querySelectorAll<HTMLButtonElement>(".sheet button")].find((b) => b.textContent === "Delegation Desk");
+    expect(stats.hasAttribute("aria-current")).toBe(false);
+    act(() => stats.click());
+    expect(entry()).toBeUndefined();
+    act(() => root.render(<MobileTabBar {...props} showDelegationDesk />));
+    expect(stats.getAttribute("aria-current")).toBe("page");
+    expect(entry()?.classList.contains("is-active")).toBe(true);
+    act(() => entry()!.click());
+    expect(props.onSelect).toHaveBeenCalledWith(DELEGATION_DESK_ID);
+  });
 
   it("traps focus in the sheet and gives it back to the Sparks button on Escape", () => {
     const sparks = [makeSpark("a")];

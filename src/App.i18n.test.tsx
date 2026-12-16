@@ -1,5 +1,5 @@
 import { act } from "react";
-import { TRAINING_ID } from "./constants";
+import { DELEGATION_DESK_ID, TRAINING_ID } from "./constants";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setLocale } from "./i18n";
 import { makeSpark } from "./testing/fixtures";
@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   snapshot: {} as Record<string, unknown>,
   navigate: vi.fn(), replace: vi.fn(), fetchSettings: vi.fn(), fetchHealth: vi.fn(),
   fetchUpdateStatus: vi.fn(),
+  fetchDelegationDesk: vi.fn(),
   fetchSparks: vi.fn(), reorderSparks: vi.fn(),
 }));
 vi.mock("./hooks/useSnapshot", () => ({ useSnapshot: () => mocks.snapshot }));
@@ -19,6 +20,7 @@ vi.mock("./hooks/useBrowserAlerts", () => ({ useBrowserAlerts: () => {} }));
 vi.mock("./hooks/useSmoothWheel", () => ({ useSmoothWheel: () => {} }));
 vi.mock("./api/client", () => ({
   fetchSettings: mocks.fetchSettings,
+  fetchDelegationDesk: mocks.fetchDelegationDesk,
   fetchHealth: mocks.fetchHealth,
   fetchUpdateStatus: mocks.fetchUpdateStatus,
   fetchSparks: mocks.fetchSparks,
@@ -75,6 +77,30 @@ afterEach(async () => {
 });
 
 describe("application shell localization", () => {
+  it.each([false, true])("gates the desk deep link, polling and palette (enabled: %s)", async (enabled) => {
+    mocks.snapshot = { ...mocks.snapshot, sparks: [], activeId: DELEGATION_DESK_ID };
+    mocks.fetchSettings.mockResolvedValue({ showDelegationDesk: enabled });
+    mocks.fetchDelegationDesk.mockResolvedValue({ routes: [], hosts: {}, canEdit: false });
+    const { container } = render(<App />);
+    expect(mocks.fetchDelegationDesk).not.toHaveBeenCalled();
+    await flush();
+    expect(mocks.fetchDelegationDesk).toHaveBeenCalledTimes(enabled ? 1 : 0);
+    expect(Boolean(container.querySelector('a[href="/delegation-desk"]'))).toBe(enabled);
+    act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true })));
+    const input = search("Delegation Desk");
+    if (!enabled) {
+      expect(mocks.navigate).toHaveBeenCalledWith("__overview__");
+      expect(document.querySelector('[role="option"]')).toBeNull();
+      return;
+    }
+    expect(mocks.navigate).not.toHaveBeenCalled();
+    expect(container.querySelector("main h1")?.textContent).toBe("Delegation Desk");
+    await act(async () => setLocale("zh-CN"));
+    expect(document.querySelector('[role="option"]')?.textContent).toContain("委派台");
+    act(() => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    expect(mocks.navigate).toHaveBeenCalledWith(DELEGATION_DESK_ID);
+  });
+
   it("redirects a disabled training deep link and does not expose its navigation", async () => {
     mocks.snapshot.activeId = TRAINING_ID;
     const { container } = render(<App />);

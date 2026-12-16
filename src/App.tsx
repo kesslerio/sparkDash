@@ -52,6 +52,7 @@ import {
   CoinsIcon,
   ExpandIcon,
   KeyIcon,
+  DelegationIcon,
   DiskIcon,
 } from "./components/ui/icons";
 import { ConnectionBanner } from "./components/ui/ConnectionBanner";
@@ -71,6 +72,7 @@ import {
   llmServerId,
   llmServerIdOf,
   TRAINING_ID,
+  DELEGATION_DESK_ID,
   benchId,
   benchTypeOf,
   idToPath,
@@ -80,6 +82,7 @@ import {
 import { TokensPage } from "./components/TokensPage/TokensPage";
 import { CostPage } from "./components/CostPage/CostPage";
 import { ApiKeysPage } from "./components/ApiKeysPage/ApiKeysPage";
+import { DelegationDeskPage } from "./components/DelegationDeskPage/DelegationDeskPage";
 import { TrainingPage } from "./components/TrainingPage/TrainingPage";
 import { EnergyPage } from "./components/EnergyPage/EnergyPage";
 import { TempsPage } from "./components/TempsPage/TempsPage";
@@ -304,6 +307,7 @@ function DashboardApp() {
 
   const isOverview = activeId === OVERVIEW_ID;
   const apiKeysEnabled = settings?.apiKeysEnabled === true;
+  const deskEnabled = settings?.showDelegationDesk === true;
   const trainingEnabled = settings?.trainingProgressEnabled === true;
   const onPage = isPageId(activeId);
   const benchType = benchTypeOf(activeId);
@@ -531,11 +535,12 @@ function DashboardApp() {
     return () => window.removeEventListener("keydown", onKey);
   }, [toggleSidebar]);
 
-  // The opt-in API Keys page does not exist while its setting is off: a deep link lands on Overview.
+  // Only redirect deep links once the server has reported which pages are enabled.
   useEffect(() => {
     if (settings && activeId === API_KEYS_ID && !apiKeysEnabled) navigate(OVERVIEW_ID);
     if (settings && activeId === TRAINING_ID && !trainingEnabled) navigate(OVERVIEW_ID);
-  }, [settings, activeId, apiKeysEnabled, trainingEnabled, navigate]);
+    if (settings && activeId === DELEGATION_DESK_ID && !deskEnabled) navigate(OVERVIEW_ID);
+  }, [settings, activeId, apiKeysEnabled, trainingEnabled, deskEnabled, navigate]);
 
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
     const cmds: PaletteCommand[] = [
@@ -588,6 +593,9 @@ function DashboardApp() {
       { id: "act:settings", group: t("commands.actions"), label: t("commands.settings"), icon: <GearIcon className="h-4 w-4" />, keywords: "Open settings preferences density refresh", run: () => setShowSettings(true) },
       { id: "act:harness", group: t("commands.actions"), label: t("commands.harness"), icon: <BotIcon className="h-4 w-4" />, keywords: "Set up harness sessions occupancy openclaw opencode hermes oh-my-pi wizard", run: () => { setHarnessSparkId(undefined); setShowHarness(true); } }
     );
+    if (deskEnabled) {
+      cmds.push({ id: "nav:delegation-desk", group: t("commands.goTo"), label: t("nav.delegationDesk"), hint: t("commands.page"), icon: <DelegationIcon className="h-4 w-4" />, keywords: "Delegation Desk routes budgets quota outcomes trial", run: () => navigate(DELEGATION_DESK_ID) });
+    }
     if (trainingEnabled) {
       cmds.push({ id: "nav:training", group: t("commands.goTo"), label: t("nav.training"), hint: t("commands.page"), icon: <ListIcon className="h-4 w-4" />, keywords: "training evaluation progress stages", run: () => navigate(TRAINING_ID) });
     }
@@ -595,7 +603,7 @@ function DashboardApp() {
       cmds.push({ id: "nav:apikeys", group: t("commands.goTo"), label: t("nav.apiKeys"), hint: t("commands.page"), icon: <KeyIcon className="h-4 w-4" />, keywords: "api keys litellm virtual keys spend budget", run: () => navigate(API_KEYS_ID) });
     }
     return cmds;
-  }, [displaySparks, displayActive, navigate, toggleSidebar, t, benchLabels, apiKeysEnabled, trainingEnabled]);
+  }, [displaySparks, displayActive, navigate, toggleSidebar, t, benchLabels, apiKeysEnabled, trainingEnabled, deskEnabled]);
 
   return (
     <div className="min-h-screen text-text">
@@ -616,6 +624,7 @@ function DashboardApp() {
           authMode={authMode}
           showApiKeys={apiKeysEnabled}
           showTraining={trainingEnabled}
+          showDelegationDesk={deskEnabled}
           updateVersion={updateStatus?.updateAvailable ? updateStatus.latestVersion : null}
           onOpenUpdate={() => setShowUpdate(true)}
         />
@@ -689,6 +698,8 @@ function DashboardApp() {
                 <CostPage />
               ) : activeId === API_KEYS_ID ? (
                 apiKeysEnabled ? <ApiKeysPage /> : null
+              ) : activeId === DELEGATION_DESK_ID ? (
+                deskEnabled ? <DelegationDeskPage unitNames={Object.fromEntries(displaySparks.map((s) => [s.id, s.name]))} /> : null
               ) : activeId === TRAINING_ID ? (
                 trainingEnabled ? <TrainingPage /> : null
               ) : activeId === ENERGY_ID ? (
@@ -709,7 +720,6 @@ function DashboardApp() {
                   hideOffline={settings?.autoHideOffline ?? false}
                   hideWorkers={hideWorkers}
                   showFleetEnergy={settings?.showFleetEnergy ?? true}
-                  showDelegationDesk={settings?.showDelegationDesk === true}
                   showInferenceActivity={settings?.inferenceActivityEnabled === true}
                   showFleetExceptions={settings?.showFleetExceptions ?? false}
                   alertsEnabled={settings?.alertsEnabled ?? false}
@@ -768,6 +778,7 @@ function DashboardApp() {
         onOpenSettings={() => setShowSettings(true)}
         showApiKeys={apiKeysEnabled}
         showTraining={trainingEnabled}
+        showDelegationDesk={deskEnabled}
       />
       <InstallPrompt />
       <CommandPalette open={showPalette} onClose={() => setShowPalette(false)} commands={paletteCommands} />

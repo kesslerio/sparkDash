@@ -21,6 +21,7 @@
     "showSidebar": "Show sidebar",
     "showSidebarTitle": "Show sidebar (Ctrl+B)",
     "apiKeys": "API Keys",
+    "delegationDesk": "Delegation Desk",
     "llmServers": "LLM Servers",
     "training": "Training"
   },
